@@ -2,13 +2,13 @@
 
 **Author:** Ahmed Adoha
 
-> **One reusable engine repository. Multiple independent projects anywhere on your PC. Accountable AI project managers that prepare real work before tapping you on the shoulder.**
+> **One reusable engine repository. Multiple independent projects anywhere on your PC. Accountable AI Project Managers that prepare real work before tapping you on the shoulder.**
 
 ---
 
 ## 1. Description
 
-When you juggle multiple projects at once (a business, a software app, a video series, or a creative venture), standard AI chats wait passively for you to remember everything. **Agent PM Engine** turns each project into an active partnership with a dedicated **Project Manager Agent**, coordinated by one central **Portfolio Manager Agent** and a **\$0 / 0-token Python Alarm-Clock Runner**.
+When you work on multiple projects at once (a business, a software app, a video series, or a creative venture), standard AI chats wait passively for you to remember everything. **Agent PM Engine** gives **each project its own dedicated Project Manager Agent**, coordinated by one central **Portfolio Manager Agent** and a **\$0 / 0-token Python Alarm-Clock Runner**.
 
 ### How the 3-Zone Architecture Keeps Everything Safe
 1. **Zone 1 — Engine Repo (`C:\Repos\agent-pm-engine`):** Generic Python CLI, scheduler, prompts, and tests. Contains **zero** personal data or API keys.
@@ -16,16 +16,16 @@ When you juggle multiple projects at once (a business, a software app, a video s
 3. **Zone 3 — Your Real Project Folders (Anywhere on your PC):** Plain folders or separate GitHub repos. **Strictly Read-Only** — the engine never edits, deletes, or adds sidecar clutter to your real project repositories.
 
 ### What Each Project Manager Agent Does
-Each registered project gets its own Project Manager Agent that:
-- **Owns `PLAN.md`, `TASKS.md`, and `DECISIONS_RISKS.md`:** Tracks your goals, deadlines, and risks, while separating `verified` facts from `assumed` guesses.
+Every project you register gets its own independent **Project Manager Agent** that:
+- **Owns `PLAN.md`, `TASKS.md`, and `DECISIONS_RISKS.md`:** Tracks your scope, milestones, deadlines, and risks, while separating `verified` facts from `assumed` guesses.
 - **Scans Your Project Read-Only:** Reads folder structure and text/doc files (skipping `.git`, `node_modules`, `.venv`, `.env` secrets, and binary/media blobs) so it knows what actually changed.
 - **Prepares Real Work Before Nudging You (Prepared-Work Gate):** Code physically blocks the agent from sending a Telegram reminder unless it has already written a concrete, non-empty draft, checklist, script, or brief into `ready_for_review/` (or an explicit `_agent_drafts` drop-box).
 - **Unsticks Overdue Tasks Automatically:** If a task is deferred `2+` times or is more than 48 hours overdue, the agent explains the delay impact, splits it into a `<= 15`-minute starter step, and drafts the starter file. After `3` deferrals, it stops task-level nagging and escalates the task to `WEEKLY_PLAN.md`.
 - **Proposes Adaptive Check-In Schedules:** Suggests when to wake up next (`+1d`, `+3d`, or `snooze_until`), subject to deterministic Python safety rules (48-hour hard-deadline cap and 30-day maximum snooze ceiling).
-- **Never Touches Your Real Files:** Cannot edit/delete your Zone 3 project files, cannot spend money, and cannot pause/kill a project without your 2-step `confirm <token>` reply.
+- **Never Touches Your Real Files:** Cannot edit or delete your Zone 3 project files, cannot spend money, and cannot pause/kill a project without your 2-step `confirm <token>` reply.
 
 ### What the Portfolio Manager Agent Does
-Instead of 5 project agents all claiming their project is Priority `#1`, one **Portfolio Manager Agent** supervises the whole portfolio:
+Instead of multiple Project Manager Agents all claiming their project is Priority `#1`, one **Portfolio Manager Agent** supervises all of them:
 - Reads every project's 1-page `STATUS.md` summary, requested hours, urgency, and any escalated tasks.
 - Checks your weekly capacity (`weekly_available_hours` in `portfolio_config.yaml`, or optional read-only ICS calendar free hours).
 - Resolves competing priorities, assigns tiers (`high`, `medium`, `low`, `paused`) and allowed check-in intervals (`allowed_interval_days`), and reviews any long (`>14d`) or out-of-tier snooze requests.
@@ -64,7 +64,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe pm.py init --data-dir "C:\PM_Data"
 ```
 
-*(Tip: If you use a custom `--data-dir` other than the default, either set `$env:AGENT_PM_DATA_DIR = "C:\PM_Data"` or pass `--data-dir "C:\PM_Data"` before each subcommand.)*
+*(Tip: If you use a custom Control Room folder like `C:\PM_Data`, pass `--data-dir "C:\PM_Data"` before each subcommand, or set `$env:AGENT_PM_DATA_DIR = "C:\PM_Data"` in your PowerShell session.)*
 
 ### Step 2 — Add Keys & Verify Health
 
@@ -82,64 +82,98 @@ Then run the built-in health check:
 .\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" doctor
 ```
 
-### Step 3 — Add a Project Manager Agent (Local Folder or GitHub Repo)
+### Step 3 — Add a Project (Creates 1 Project Manager Agent Per Project)
 
-Your real projects stay wherever they live. If a project is on GitHub, clone it locally first (`git clone <repo-url> C:\Projects\my-app`), then register its local path:
+**One `pm.py add` command registers one project and creates one dedicated Project Manager Agent for it.** Repeat this command once for each project you want managed.
 
 ```powershell
-# Daily high-priority project (drafts saved inside C:\PM_Data\projects\my-saas\ready_for_review\)
-.\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" add my-saas --path "C:\Projects\my-saas" --pace "1d"
-
-# GitHub repo cloned locally (strictly Read-Only; never dirties your repo's git status)
-.\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" add my-app --path "C:\Repos\my-app" --pace "3d"
-
-# Heavy media folder with an explicit drop-box folder where drafts may be written
-.\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" add video-series --path "D:\Media\video-series" --pace "3d" --dropbox "D:\Media\video-series\_agent_drafts"
-
-# Project snoozed until a future date (auto-capped at 30 days max)
-.\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" add side-project --path "D:\Projects\side-project" --snooze-until "2027-01-15"
+# Basic command: register ONE project (local folder) with a 3-day check-in pace
+.\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" add my-app --path "C:\Projects\my-app" --pace "3d"
 ```
 
-### Step 4 — Give Each Agent the Access It Needs
+**Common variations (pick only the flags you need):**
+- **If the project is a GitHub repository:** Clone it to your PC first, then point `--path` at that local clone (the engine is strictly Read-Only, so your repo's `git status` stays completely clean):
+  ```powershell
+  git clone https://github.com/your-org/your-repo.git C:\Repos\your-repo
+  .\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" add your-repo --path "C:\Repos\your-repo" --pace "3d"
+  ```
+- **If you want prepared drafts written inside a specific subfolder of that project:** Add `--dropbox`:
+  ```powershell
+  .\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" add my-media --path "C:\Projects\my-media" --pace "3d" --dropbox "C:\Projects\my-media\_agent_drafts"
+  ```
+- **If a project is on hold until a future date:** Add `--snooze-until` (auto-capped at 30 days max):
+  ```powershell
+  .\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" add side-project --path "C:\Projects\side-project" --snooze-until "2027-01-15"
+  ```
+
+### Step 4 — Introduce Each Project to Its Agent (Scope, Goals, Priorities & Milestones)
+
+Right after you run `pm.py add <slug>`, the engine creates a dedicated folder for that agent at `C:\PM_Data\projects\<slug>\`. The agent learns about its project from **two sources**:
+
+1. **The Control Room Brief (`C:\PM_Data\projects\<slug>\`) — Edit these files to brief the agent:**
+   - **`PLAN.md`:** Write the project's **Vision**, **Scope**, **Target Metrics**, **Milestones**, and `key_assumptions`.
+   - **`TASKS.md`:** List initial tasks in the YAML frontmatter with `priority` (`p1`, `p2`, `p3`), `due_date`, and `hard_deadline: true` for fixed deadlines.
+   - **`DECISIONS_RISKS.md`:** Record past decisions, constraints, and pause/kill triggers.
+
+   Example `TASKS.md` entry inside `C:\PM_Data\projects\my-app\TASKS.md`:
+   ```yaml
+   ---
+   project: "my-app"
+   tasks:
+     - id: "APP-01"
+       title: "Finish onboarding flow and pricing page"
+       status: "todo"
+       priority: "p1"
+       owner: "human"
+       due_date: "2026-12-20"
+       hard_deadline: true
+       est_minutes: 60
+   ---
+   ```
+
+2. **Your Real Project Folder (Automatic Read-Only Scan):**
+   If your project folder (`--path`) already contains `README.md`, `PLAN.md`, `ROADMAP.md`, `TODO.md`, `NOTES.md`, or `BRIEF.md`, the agent automatically reads them on every check-in.
+
+3. **Run the first check-in** so the agent absorbs your brief and prepares its first draft:
+   ```powershell
+   .\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" run --project my-app
+   ```
+
+### Step 5 — Understand & Control Agent Access
 
 - **Read Access:** Automatic and strictly Read-Only on `--path`. Secrets (`.env`, `credentials.json`, `token.json`), `.git/`, `node_modules/`, `.venv/`, and binary files are automatically skipped.
 - **Draft Write Access:**
   - **Default (`write_scope: null`):** Prepared drafts are written only to `C:\PM_Data\projects\<slug>\ready_for_review\`.
-  - **Drop-Box (`--dropbox`):** If you want drafts placed inside a specific subfolder of your project, pass `--dropbox "<subfolder>"`. Path-traversal checks (`is_relative_to`) physically block writing anywhere outside that exact folder.
+  - **Drop-Box (`--dropbox`):** If configured, drafts are written only inside that exact subfolder. Path-traversal checks (`is_relative_to`) physically block writing anywhere else.
 
-### Step 5 — Adapt a Specific Project Agent
+### Step 6 — Adapt, Pause, or Delete a Project Manager Agent
 
-Each project has its own isolated folder in `C:\PM_Data\projects\<slug>\`:
-- **Change path, drop-box, or AI model:** Edit `C:\PM_Data\projects\<slug>\config.json`:
-  ```json
-  {
-    "slug": "my-saas",
-    "display_name": "My SaaS",
-    "target_dir": "C:\\Projects\\my-saas",
-    "write_scope": null,
-    "model_override": {
-      "provider": "gemini",
-      "model": "gemini-2.5-flash"
-    },
-    "enabled": true
-  }
-  ```
-- **Update goals, metrics, or tasks:** Edit `PLAN.md` or `TASKS.md` inside `C:\PM_Data\projects\<slug>\`.
+Each project's settings live in `C:\PM_Data\projects\<slug>\config.json`:
 
-### Step 6 — Pause, Cancel, or Delete a Project Agent
+```json
+{
+  "slug": "my-app",
+  "display_name": "My App",
+  "target_dir": "C:\\Projects\\my-app",
+  "write_scope": null,
+  "model_override": {
+    "provider": "gemini",
+    "model": "gemini-2.5-flash"
+  },
+  "enabled": true
+}
+```
 
-Your real project folder (Zone 3) is never modified or deleted when you pause or remove an agent.
-
-- **Via Telegram (2-step confirmation):**
-  - Pause check-ins: `pause my-saas` → reply `confirm <TOKEN>`
-  - Cancel/kill project tracking: `kill my-saas` → reply `confirm <TOKEN>`
-- **Temporarily disable via config:** Set `"enabled": false` in `C:\PM_Data\projects\<slug>\config.json`.
-- **Permanently remove from Control Room:**
+- **Adapt an agent:** Edit `config.json` (change `target_dir`, `write_scope`, or `model_override`), or update `PLAN.md` / `TASKS.md`. You can also steer it anytime from Telegram with `@my-app <new priority or instruction>`.
+- **Pause or cancel via Telegram (2-step confirmation):**
+  - Pause check-ins: `pause my-app` → reply `confirm <TOKEN>`
+  - Cancel/kill tracking: `kill my-app` → reply `confirm <TOKEN>`
+- **Disable temporarily:** Set `"enabled": false` in `C:\PM_Data\projects\<slug>\config.json`.
+- **Delete permanently (never touches your real project folder):**
   ```powershell
-  # Removes only the PM_Data tracking folder (your real project folder stays untouched)
-  Remove-Item -Recurse -Force "C:\PM_Data\projects\my-saas"
+  Remove-Item -Recurse -Force "C:\PM_Data\projects\my-app"
   ```
-  *(Also remove the `"my-saas"` entry under `"projects"` in `C:\PM_Data\portfolio_state.json`.)*
+  *(Also remove the `"my-app"` entry under `"projects"` in `C:\PM_Data\portfolio_state.json`.)*
 
 ---
 
@@ -147,7 +181,7 @@ Your real project folder (Zone 3) is never modified or deleted when you pause or
 
 ### Configure Global Settings
 
-Edit `C:\PM_Data\portfolio_config.yaml` to set your weekly available hours, quiet hours (notifications are queued to `DAILY_BRIEF.md` during quiet hours), daily nudge limits, and models:
+Edit `C:\PM_Data\portfolio_config.yaml` to set your weekly available hours, quiet hours (notifications are queued to `DAILY_BRIEF.md` during quiet hours), daily nudge limits, and default AI models:
 
 ```yaml
 owner_name: "Your Name"
@@ -179,8 +213,8 @@ Set-Location C:\Repos\agent-pm-engine
 .\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" status
 
 # Manually run one Project Manager check-in (routine prep or deep strategic challenge)
-.\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" run --project my-saas
-.\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" run --project my-saas --strategic
+.\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" run --project my-app
+.\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" run --project my-app --strategic
 
 # Run the Portfolio Manager across all projects to generate WEEKLY_PLAN.md
 .\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" portfolio-review
@@ -196,10 +230,11 @@ Set-Location C:\Repos\agent-pm-engine
 
 ### End-to-End Example Workflow
 
-1. **You register a project:**
+1. **You register a project and brief its agent:**
    ```powershell
-   .\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" add my-saas --path "C:\Projects\my-saas" --pace "1d"
+   .\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" add my-app --path "C:\Projects\my-app" --pace "1d"
    ```
+   Then you add your goals/milestones in `C:\PM_Data\projects\my-app\PLAN.md` and initial tasks in `TASKS.md`.
 2. **You enable Windows Task Scheduler:**
    ```powershell
    .\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" schedule --enable
@@ -207,16 +242,16 @@ Set-Location C:\Repos\agent-pm-engine
    This registers three tasks: `AgentPM_HourlyTick` (hourly), `AgentPM_WakeCatchUp` (at logon), and `AgentPM_WeeklyPortfolio` (Sundays at `09:00`).
 3. **Hourly checks cost \$0 when nothing is due:**
    `pm.py tick` checks `portfolio_state.json`. If no project is due and you sent no Telegram `@project` message, it exits immediately with **0 LLM calls**.
-4. **When `my-saas` wakes up:**
-   - The Partner reads `C:\Projects\my-saas` (read-only) and your `TASKS.md`.
-   - It writes a concrete draft into `C:\PM_Data\projects\my-saas\ready_for_review\TASK-01_launch_checklist.md`.
+4. **When `my-app` wakes up:**
+   - Its Project Manager Agent reads `C:\Projects\my-app` (read-only) and `TASKS.md`.
+   - It writes a concrete draft into `C:\PM_Data\projects\my-app\ready_for_review\APP-01_launch_checklist.md`.
    - It commits the updated state to `PM_Data`'s local Git repo **first**, then sends a short Telegram message:
-     > `[my-saas] Prepared launch checklist in ready_for_review/TASK-01_launch_checklist.md. Next 15m step: review pricing tiers.`
+     > `[my-app] Prepared launch checklist in ready_for_review/APP-01_launch_checklist.md. Next 15m step: review pricing tiers.`
 5. **You reply right from Telegram:**
-   - `done TASK-01` — Marks `TASK-01` as `done` in `TASKS.md`.
-   - `snooze my-saas 3d` — Snoozes `my-saas` for 3 days (automatically capped 48h before any hard deadline).
+   - `done APP-01` — Marks `APP-01` as `done` in `TASKS.md`.
+   - `snooze my-app 3d` — Snoozes `my-app` for 3 days (automatically capped 48h before any hard deadline).
    - `@my-app Focus the next sprint on onboarding` — Wakes `my-app` on the next tick with your instruction.
-   - `pause side-project` → `confirm <TOKEN>` — Safely pauses a project with 2-step confirmation.
+   - `pause my-app` → `confirm <TOKEN>` — Safely pauses the project with 2-step confirmation.
 6. **Every Sunday at `09:00`:**
    `pm.py portfolio-review` reads all `STATUS.md` files, balances hours against your `weekly_available_hours`, updates priority tiers, and writes `C:\PM_Data\WEEKLY_PLAN.md`.
 
