@@ -1,0 +1,254 @@
+"""Pydantic schemas and YAML-frontmatter Markdown helpers for Agent PM Engine."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Literal, Optional
+
+import yaml
+from pydantic import BaseModel, Field, field_validator
+
+
+class QuietHoursConfig(BaseModel):
+    start: str = "20:00"
+    end: str = "09:00"
+    timezone: str = "Europe/Berlin"
+
+
+class NotificationsConfig(BaseModel):
+    channel: str = "telegram"
+    max_daily_nudges: int = 2
+    max_wake_runs_per_day: int = 3
+
+
+class ScheduleBoundsConfig(BaseModel):
+    min_interval_hours: int = 20
+    auto_approve_max_days: int = 14
+    max_snooze_ceiling_days: int = 30
+    deadline_buffer_hours: int = 48
+
+
+class ModelRoleConfig(BaseModel):
+    provider: Literal["gemini", "openai_compat", "claude_cli", "anthropic", "mock"]
+    model: str
+    base_url: Optional[str] = None
+    api_key_env: Optional[str] = None
+
+
+class ModelsConfig(BaseModel):
+    routine_partner: ModelRoleConfig = Field(
+        default_factory=lambda: ModelRoleConfig(provider="gemini", model="gemini-2.5-flash")
+    )
+    weekly_strategic: ModelRoleConfig = Field(
+        default_factory=lambda: ModelRoleConfig(provider="claude_cli", model="sonnet")
+    )
+    monthly_budget_usd_cap: float = 15.0
+
+
+class CalendarConfig(BaseModel):
+    enabled: bool = False
+    ics_url_or_path: Optional[str] = None
+    work_hours_per_day: float = 8.0
+
+
+class PortfolioConfig(BaseModel):
+    owner_name: str = "Ahmed"
+    weekly_available_hours: int = 15
+    quiet_hours: QuietHoursConfig = Field(default_factory=QuietHoursConfig)
+    notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
+    schedule_bounds: ScheduleBoundsConfig = Field(default_factory=ScheduleBoundsConfig)
+    models: ModelsConfig = Field(default_factory=ModelsConfig)
+    calendar: CalendarConfig = Field(default_factory=CalendarConfig)
+
+
+class DailyCounters(BaseModel):
+    date: str
+    nudges_sent: int = 0
+    wake_runs: int = 0
+
+
+class PendingConfirmation(BaseModel):
+    action: Literal["pause", "kill"]
+    project: str
+    requested_at: str
+    expires_at: str
+
+
+class QueuedNotification(BaseModel):
+    project: str
+    text: str
+    created_at: str
+
+
+class ProjectScheduleState(BaseModel):
+    priority_tier: Literal["high", "medium", "low", "paused"] = "medium"
+    allowed_interval_days: tuple[int, int] = (1, 3)
+    next_check: str
+    snooze_until: Optional[str] = None
+    earliest_hard_deadline: Optional[str] = None
+    wake_reason: str = "scheduled_partner_check"
+    set_by: str = "init"
+    pending_pm_review: bool = False
+    escalation_note: Optional[str] = None
+
+
+class PortfolioState(BaseModel):
+    last_hourly_tick: Optional[str] = None
+    last_weekly_portfolio_run: Optional[str] = None
+    telegram_last_update_id: int = 0
+    daily_counters: DailyCounters
+    monthly_spend_usd: float = 0.0
+    spend_month: str = ""
+    pending_confirmations: dict[str, PendingConfirmation] = Field(default_factory=dict)
+    queued_notifications: list[QueuedNotification] = Field(default_factory=list)
+    projects: dict[str, ProjectScheduleState] = Field(default_factory=dict)
+
+
+class ProjectConfig(BaseModel):
+    slug: str
+    display_name: str
+    target_dir: str
+    write_scope: Optional[str] = None
+    model_override: Optional[ModelRoleConfig] = None
+    enabled: bool = True
+
+    @field_validator("slug")
+    @classmethod
+    def validate_slug(cls, v: str) -> str:
+        cleaned = v.strip().lower()
+        if not cleaned or not all(ch.isalnum() or ch in ("-", "_") for ch in cleaned):
+            raise ValueError("Project slug must contain only lowercase letters, numbers, '-' or '_'.")
+        return cleaned
+
+
+class KeyAssumption(BaseModel):
+    statement: str
+    confidence: Literal["verified", "assumed"]
+    source: str
+    verified_at: Optional[str] = None
+
+
+class PlanFrontmatter(BaseModel):
+    project: str
+    last_strategic_review: Optional[str] = None
+    key_assumptions: list[KeyAssumption] = Field(default_factory=list)
+
+
+class TaskItem(BaseModel):
+    id: str
+    title: str
+    status: Literal["todo", "in_progress", "blocked", "done", "snoozed", "kill_requested"] = "todo"
+    priority: Literal["p1", "p2", "p3"] = "p2"
+    owner: Literal["human", "agent"] = "human"
+    due_date: Optional[str] = None
+    hard_deadline: bool = False
+    est_minutes: int = 30
+    defer_count: int = 0
+    last_nudged: Optional[str] = None
+    artifact_file: Optional[str] = None
+    completion_criteria: str = ""
+
+
+class TasksFrontmatter(BaseModel):
+    project: str
+    tasks: list[TaskItem] = Field(default_factory=list)
+
+
+class StatusFrontmatter(BaseModel):
+    project: str
+    updated_at: str
+    summary: str
+    hours_requested_this_week: float = 0.0
+    urgency: Literal["high", "medium", "low"] = "medium"
+    proposed_next_check_days: Optional[int] = None
+    proposed_snooze_until: Optional[str] = None
+    recommend_pause_or_kill: Optional[Literal["pause", "kill"]] = None
+    top_blocker: Optional[str] = None
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    """Write text atomically using a temporary file in the same directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_json(path: Path, payload: Any) -> None:
+    atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+
+
+def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+    """Split a Markdown file with YAML frontmatter into (metadata_dict, body)."""
+    normalized = text.replace("\r\n", "\n")
+    if not normalized.startswith("---\n"):
+        raise ValueError("Markdown file must start with YAML frontmatter ('---').")
+    end_idx = normalized.find("\n---\n", 4)
+    if end_idx == -1:
+        if normalized.endswith("\n---"):
+            end_idx = len(normalized) - 4
+            body = ""
+        else:
+            raise ValueError("YAML frontmatter closing delimiter ('---') not found.")
+    else:
+        body = normalized[end_idx + 5 :]
+    raw_yaml = normalized[4:end_idx]
+    data = yaml.safe_load(raw_yaml)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise ValueError("YAML frontmatter must parse to a mapping/dictionary.")
+    return data, body.lstrip("\n")
+
+
+def dump_frontmatter(frontmatter: dict[str, Any], body: str) -> str:
+    yaml_text = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True).strip()
+    body_clean = body.lstrip("\n").rstrip() + "\n" if body.strip() else ""
+    if body_clean:
+        return f"---\n{yaml_text}\n---\n\n{body_clean}"
+    return f"---\n{yaml_text}\n---\n"
+
+
+def render_tasks_markdown(fm: TasksFrontmatter, notes_section: str = "") -> str:
+    """Render TASKS.md deterministically from validated TasksFrontmatter."""
+    lines = [
+        f"# Tasks — {fm.project}",
+        "",
+        "| ID | Status | Priority | Owner | Due | Hard? | Est | Defers | Title | Artifact |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+    ]
+    if not fm.tasks:
+        lines.append("| _none_ | - | - | - | - | - | - | - | No tasks yet | - |")
+    else:
+        for t in fm.tasks:
+            due = t.due_date or "-"
+            hard = "YES" if t.hard_deadline else "no"
+            art = t.artifact_file or "-"
+            title = t.title.replace("|", "\\|")
+            lines.append(
+                f"| {t.id} | {t.status} | {t.priority} | {t.owner} | {due} | {hard} | {t.est_minutes}m | {t.defer_count} | {title} | {art} |"
+            )
+    if notes_section.strip():
+        lines.extend(["", notes_section.strip()])
+    return dump_frontmatter(fm.model_dump(mode="json"), "\n".join(lines))
+
+
+def load_validated_frontmatter(path: Path, model_cls: type[BaseModel]) -> tuple[Any, str]:
+    text = path.read_text(encoding="utf-8")
+    raw_meta, body = parse_frontmatter(text)
+    return model_cls.model_validate(raw_meta), body
+
+
+def parse_iso_datetime(value: str) -> datetime:
+    return datetime.fromisoformat(value)

@@ -1,0 +1,337 @@
+"""Daemonless Telegram polling (getUpdates), command parser, quiet hours, and commit-before-send."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime, time, timedelta
+from pathlib import Path
+from typing import Any, Optional
+from zoneinfo import ZoneInfo
+
+from engine.scheduler import apply_schedule_guards, parse_pace_days
+from engine.schemas import (
+    PendingConfirmation,
+    PortfolioConfig,
+    PortfolioState,
+    QueuedNotification,
+    TasksFrontmatter,
+    atomic_write_text,
+    load_validated_frontmatter,
+    render_tasks_markdown,
+)
+from engine.state_store import git_commit_all, list_project_configs, save_state
+
+
+@dataclass
+class ParsedCommand:
+    kind: str  # "done" | "snooze" | "pause" | "kill" | "confirm" | "wake" | "unknown"
+    target: Optional[str] = None
+    arg: Optional[str] = None
+    raw: str = ""
+
+
+class TelegramClient:
+    """Minimal stdlib Telegram Bot API client (getUpdates + sendMessage + getMe)."""
+
+    def __init__(self, token: Optional[str] = None, chat_id: Optional[str] = None) -> None:
+        self.token = (token or os.environ.get("TELEGRAM_BOT_TOKEN", "")).strip()
+        self.chat_id = (chat_id or os.environ.get("TELEGRAM_CHAT_ID", "")).strip()
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.token and self.chat_id)
+
+    def _call(self, method: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        if not self.token:
+            raise RuntimeError("TELEGRAM_BOT_TOKEN is not configured.")
+        url = f"https://api.telegram.org/bot{self.token}/{method}"
+        data = json.dumps(payload or {}).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def get_me(self) -> dict[str, Any]:
+        return self._call("getMe")
+
+    def get_updates(self, offset: int) -> list[dict[str, Any]]:
+        res = self._call("getUpdates", {"offset": offset, "timeout": 0, "limit": 50})
+        return res.get("result") or []
+
+    def send_message(self, text: str, chat_id: Optional[str] = None) -> bool:
+        target_chat = (chat_id or self.chat_id).strip()
+        if not target_chat:
+            return False
+        res = self._call("sendMessage", {"chat_id": target_chat, "text": text})
+        return bool(res.get("ok"))
+
+
+def is_quiet_hours(cfg: PortfolioConfig, now: datetime) -> bool:
+    tz = ZoneInfo(cfg.quiet_hours.timezone)
+    local_now = now.astimezone(tz).time()
+    start_h, start_m = (int(x) for x in cfg.quiet_hours.start.split(":"))
+    end_h, end_m = (int(x) for x in cfg.quiet_hours.end.split(":"))
+    start_t = time(start_h, start_m)
+    end_t = time(end_h, end_m)
+    if start_t <= end_t:
+        return start_t <= local_now < end_t
+    return local_now >= start_t or local_now < end_t
+
+
+def parse_telegram_command(text: str) -> ParsedCommand:
+    cleaned = text.strip()
+    if not cleaned:
+        return ParsedCommand(kind="unknown", raw=text)
+
+    if cleaned.startswith("@"):
+        parts = cleaned[1:].split(None, 1)
+        slug = parts[0].strip().lower()
+        msg = parts[1].strip() if len(parts) > 1 else "User requested check-in."
+        return ParsedCommand(kind="wake", target=slug, arg=msg, raw=text)
+
+    m_done = re.match(r"^done\s+([A-Za-z0-9_-]+)$", cleaned, flags=re.IGNORECASE)
+    if m_done:
+        return ParsedCommand(kind="done", target=m_done.group(1), raw=text)
+
+    m_snooze = re.match(r"^snooze\s+([A-Za-z0-9_-]+)\s+(\S+)$", cleaned, flags=re.IGNORECASE)
+    if m_snooze:
+        return ParsedCommand(
+            kind="snooze",
+            target=m_snooze.group(1).lower(),
+            arg=m_snooze.group(2),
+            raw=text,
+        )
+
+    m_pause = re.match(r"^pause\s+([A-Za-z0-9_-]+)$", cleaned, flags=re.IGNORECASE)
+    if m_pause:
+        return ParsedCommand(kind="pause", target=m_pause.group(1).lower(), raw=text)
+
+    m_kill = re.match(r"^kill\s+([A-Za-z0-9_-]+)$", cleaned, flags=re.IGNORECASE)
+    if m_kill:
+        return ParsedCommand(kind="kill", target=m_kill.group(1).lower(), raw=text)
+
+    m_confirm = re.match(r"^confirm\s+([A-Za-z0-9_-]+)$", cleaned, flags=re.IGNORECASE)
+    if m_confirm:
+        return ParsedCommand(kind="confirm", target=m_confirm.group(1).upper(), raw=text)
+
+    return ParsedCommand(kind="unknown", raw=text)
+
+
+def _mark_task_done(data_dir: Path, task_id: str) -> Optional[str]:
+    for proj in list_project_configs(data_dir):
+        tasks_path = data_dir / "projects" / proj.slug / "TASKS.md"
+        if not tasks_path.exists():
+            continue
+        fm, _ = load_validated_frontmatter(tasks_path, TasksFrontmatter)
+        for task in fm.tasks:
+            if task.id.lower() == task_id.lower():
+                task.status = "done"
+                atomic_write_text(tasks_path, render_tasks_markdown(fm))
+                git_commit_all(data_dir, f"Telegram: mark {task.id} done")
+                return proj.slug
+    return None
+
+
+def poll_and_apply_commands(
+    data_dir: Path,
+    state: PortfolioState,
+    cfg: PortfolioConfig,
+    now: datetime,
+    client: Optional[TelegramClient] = None,
+) -> tuple[dict[str, str], list[str]]:
+    """
+    Poll Telegram updates, persist update_id immediately, and apply quick commands.
+    Returns (wake_messages_by_slug, ack_messages).
+    """
+    tg = client or TelegramClient()
+    if not tg.token:
+        return {}, []
+
+    updates = tg.get_updates(offset=state.telegram_last_update_id + 1)
+    if not updates:
+        return {}, []
+
+    max_uid = max(int(u.get("update_id", 0)) for u in updates)
+    if max_uid > state.telegram_last_update_id:
+        state.telegram_last_update_id = max_uid
+        save_state(data_dir, state)
+
+    wake_messages: dict[str, str] = {}
+    acks: list[str] = []
+    tz = ZoneInfo(cfg.quiet_hours.timezone)
+
+    for upd in updates:
+        msg = upd.get("message") or {}
+        if tg.chat_id and str((msg.get("chat") or {}).get("id", "")) != tg.chat_id:
+            continue
+        text = str(msg.get("text") or "").strip()
+        if not text:
+            continue
+        cmd = parse_telegram_command(text)
+
+        if cmd.kind == "done" and cmd.target:
+            found_slug = _mark_task_done(data_dir, cmd.target)
+            acks.append(
+                f"Marked {cmd.target} done in {found_slug}."
+                if found_slug
+                else f"Task {cmd.target} not found."
+            )
+
+        elif cmd.kind == "snooze" and cmd.target and cmd.arg:
+            if cmd.target not in state.projects:
+                acks.append(f"Project '{cmd.target}' not found.")
+                continue
+            tasks_path = data_dir / "projects" / cmd.target / "TASKS.md"
+            tasks_fm, _ = load_validated_frontmatter(tasks_path, TasksFrontmatter)
+            proposed_days = None
+            proposed_snooze = None
+            if re.match(r"^\d+d?$", cmd.arg, flags=re.IGNORECASE):
+                proposed_days = parse_pace_days(cmd.arg)
+            else:
+                raw_d = cmd.arg.strip()
+                proposed_snooze = (
+                    datetime.fromisoformat(f"{raw_d}T09:00:00").replace(tzinfo=tz)
+                    if len(raw_d) == 10
+                    else datetime.fromisoformat(raw_d)
+                )
+            decision = apply_schedule_guards(
+                now=now,
+                project_state=state.projects[cmd.target],
+                tasks_fm=tasks_fm,
+                bounds=cfg.schedule_bounds,
+                proposed_days=proposed_days,
+                proposed_snooze_until=proposed_snooze,
+            )
+            st = state.projects[cmd.target]
+            st.next_check = decision.next_check.isoformat(timespec="seconds")
+            st.snooze_until = decision.snooze_until.isoformat(timespec="seconds") if decision.snooze_until else None
+            st.pending_pm_review = decision.pending_pm_review
+            st.escalation_note = decision.escalation_note
+            st.set_by = "telegram_snooze"
+            acks.append(f"Snoozed {cmd.target} until {st.next_check[:16]}.")
+
+        elif cmd.kind in ("pause", "kill") and cmd.target:
+            if cmd.target not in state.projects:
+                acks.append(f"Project '{cmd.target}' not found.")
+                continue
+            token = secrets.token_hex(3).upper()
+            state.pending_confirmations[token] = PendingConfirmation(
+                action=cmd.kind,  # type: ignore[arg-type]
+                project=cmd.target,
+                requested_at=now.isoformat(timespec="seconds"),
+                expires_at=(now + timedelta(hours=24)).isoformat(timespec="seconds"),
+            )
+            acks.append(f"Reply `confirm {token}` within 24h to {cmd.kind} '{cmd.target}'.")
+
+        elif cmd.kind == "confirm" and cmd.target:
+            conf = state.pending_confirmations.pop(cmd.target, None)
+            if not conf:
+                acks.append(f"Confirmation token {cmd.target} not found or expired.")
+                continue
+            if conf.action == "pause" and conf.project in state.projects:
+                state.projects[conf.project].priority_tier = "paused"
+                state.projects[conf.project].set_by = "telegram_confirm"
+                acks.append(f"Project '{conf.project}' paused.")
+            elif conf.action == "kill":
+                tasks_path = data_dir / "projects" / conf.project / "TASKS.md"
+                if tasks_path.exists():
+                    fm, _ = load_validated_frontmatter(tasks_path, TasksFrontmatter)
+                    for t in fm.tasks:
+                        if t.status != "done":
+                            t.status = "kill_requested"
+                    atomic_write_text(tasks_path, render_tasks_markdown(fm))
+                if conf.project in state.projects:
+                    state.projects[conf.project].priority_tier = "paused"
+                acks.append(f"Kill confirmed for '{conf.project}' (control room tasks marked kill_requested; external folder untouched).")
+
+        elif cmd.kind == "wake" and cmd.target:
+            if cmd.target not in state.projects:
+                acks.append(f"Project '{cmd.target}' not found.")
+                continue
+            if state.daily_counters.wake_runs >= cfg.notifications.max_wake_runs_per_day:
+                acks.append(f"Daily wake limit ({cfg.notifications.max_wake_runs_per_day}) reached for today.")
+                continue
+            state.daily_counters.wake_runs += 1
+            st = state.projects[cmd.target]
+            st.next_check = now.isoformat(timespec="seconds")
+            st.snooze_until = None
+            st.wake_reason = "user_message"
+            wake_messages[cmd.target] = cmd.arg or "User requested check-in."
+
+    save_state(data_dir, state)
+    if acks and tg.configured:
+        git_commit_all(data_dir, "Telegram command updates")
+        for ack in acks:
+            tg.send_message(ack)
+    return wake_messages, acks
+
+
+def deliver_or_queue_nudge(
+    data_dir: Path,
+    state: PortfolioState,
+    cfg: PortfolioConfig,
+    slug: str,
+    text: str,
+    now: datetime,
+    urgent: bool = False,
+    client: Optional[TelegramClient] = None,
+) -> bool:
+    """Commit state locally first, then send on Telegram or queue during quiet hours."""
+    tg = client or TelegramClient()
+    quiet = is_quiet_hours(cfg, now)
+    over_cap = state.daily_counters.nudges_sent >= cfg.notifications.max_daily_nudges
+
+    if (quiet and not urgent) or over_cap or not tg.configured:
+        state.queued_notifications.append(
+            QueuedNotification(project=slug, text=text, created_at=now.isoformat(timespec="seconds"))
+        )
+        brief_path = data_dir / "DAILY_BRIEF.md"
+        existing = brief_path.read_text(encoding="utf-8") if brief_path.exists() else "# Daily Brief Queue\n"
+        atomic_write_text(brief_path, existing.rstrip() + f"\n- **[{slug}]** ({now.strftime('%H:%M')}): {text}\n")
+        save_state(data_dir, state)
+        git_commit_all(data_dir, f"Queue notification for {slug}")
+        return False
+
+    save_state(data_dir, state)
+    git_commit_all(data_dir, f"Commit before Telegram send ({slug})")
+    sent = tg.send_message(f"[{slug}] {text}")
+    if sent:
+        state.daily_counters.nudges_sent += 1
+        save_state(data_dir, state)
+    return sent
+
+
+def flush_queued_notifications(
+    data_dir: Path,
+    state: PortfolioState,
+    cfg: PortfolioConfig,
+    now: datetime,
+    client: Optional[TelegramClient] = None,
+) -> int:
+    if not state.queued_notifications or is_quiet_hours(cfg, now):
+        return 0
+    tg = client or TelegramClient()
+    if not tg.configured:
+        return 0
+
+    lines = [f"- [{q.project}] {q.text}" for q in state.queued_notifications]
+    summary = "Morning Brief (queued updates):\n" + "\n".join(lines)
+    save_state(data_dir, state)
+    git_commit_all(data_dir, "Commit before morning brief flush")
+    if tg.send_message(summary):
+        count = len(state.queued_notifications)
+        state.queued_notifications.clear()
+        save_state(data_dir, state)
+        return count
+    return 0

@@ -1,0 +1,27 @@
+owner_name: "Ahmed"
+weekly_available_hours: 15
+quiet_hours:
+  start: "20:00"
+  end: "09:00"
+  timezone: "Europe/Berlin"
+notifications:
+  channel: "telegram"
+  max_daily_nudges: 2
+  max_wake_runs_per_day: 3
+schedule_bounds:
+  min_interval_hours: 20
+  auto_approve_max_days: 14
+  max_snooze_ceiling_days: 30
+  deadline_buffer_hours: 48
+models:
+  routine_partner:
+    provider: "gemini"
+    model: "gemini-2.5-flash"
+  weekly_strategic:
+    provider: "claude_cli"
+    model: "sonnet"
+  monthly_budget_usd_cap: 15.0
+calendar:
+  enabled: false
+  ics_url_or_path: null
+  work_hours_per_day: 8.0
