@@ -2,21 +2,21 @@
 
 **Author:** Ahmed Adoha
 
-> **One reusable engine repository. Multiple independent projects anywhere on your PC. Accountable AI Project Partners that prepare real work before tapping you on the shoulder.**
+> **One reusable engine repository. Multiple independent projects anywhere on your PC. Accountable AI project managers that prepare real work before tapping you on the shoulder.**
 
 ---
 
 ## 1. Description
 
-When you juggle multiple projects at once (a business, a software app, a video series, or a creative venture), standard AI chats wait passively for you to remember everything. **Agent PM Engine** turns each project into an active partnership with a dedicated **Project Partner Agent**, coordinated by one central **Portfolio Manager Agent** and a **\$0 / 0-token Python Alarm-Clock Runner**.
+When you juggle multiple projects at once (a business, a software app, a video series, or a creative venture), standard AI chats wait passively for you to remember everything. **Agent PM Engine** turns each project into an active partnership with a dedicated **Project Manager Agent**, coordinated by one central **Portfolio Manager Agent** and a **\$0 / 0-token Python Alarm-Clock Runner**.
 
 ### How the 3-Zone Architecture Keeps Everything Safe
 1. **Zone 1 — Engine Repo (`C:\Repos\agent-pm-engine`):** Generic Python CLI, scheduler, prompts, and tests. Contains **zero** personal data or API keys.
 2. **Zone 2 — Local Control Room (`C:\PM_Data` or any folder you choose):** A private, local-only Git repository on your PC (never pushed to GitHub). Stores your `.env` keys, schedules, `PLAN.md`, `TASKS.md`, `WEEKLY_PLAN.md`, and prepared drafts — with automatic local Git commits for instant Undo.
 3. **Zone 3 — Your Real Project Folders (Anywhere on your PC):** Plain folders or separate GitHub repos. **Strictly Read-Only** — the engine never edits, deletes, or adds sidecar clutter to your real project repositories.
 
-### What Each Project Partner Agent Does
-Each registered project gets its own Project Partner Agent that:
+### What Each Project Manager Agent Does
+Each registered project gets its own Project Manager Agent that:
 - **Owns `PLAN.md`, `TASKS.md`, and `DECISIONS_RISKS.md`:** Tracks your goals, deadlines, and risks, while separating `verified` facts from `assumed` guesses.
 - **Scans Your Project Read-Only:** Reads folder structure and text/doc files (skipping `.git`, `node_modules`, `.venv`, `.env` secrets, and binary/media blobs) so it knows what actually changed.
 - **Prepares Real Work Before Nudging You (Prepared-Work Gate):** Code physically blocks the agent from sending a Telegram reminder unless it has already written a concrete, non-empty draft, checklist, script, or brief into `ready_for_review/` (or an explicit `_agent_drafts` drop-box).
@@ -39,7 +39,7 @@ Instead of 5 project agents all claiming their project is Priority `#1`, one **P
 - **Python:** Python `3.11+`
 - **Git:** Installed and available on `PATH`
 - **AI Provider (at least one):**
-  - **Gemini API** (`GEMINI_API_KEY`) — recommended for fast, low-cost daily partner check-ins (`gemini-2.5-flash`).
+  - **Gemini API** (`GEMINI_API_KEY`) — recommended for fast, low-cost daily PM check-ins (`gemini-2.5-flash`).
   - **Claude CLI** (`claude`) — uses an existing Claude Pro/Max CLI login (`claude -p` in read-only mode) for weekly strategic reviews.
   - **OpenAI / Groq / Anthropic API** (`OPENAI_API_KEY`, `GROQ_API_KEY`, or `ANTHROPIC_API_KEY`) — optional alternatives.
 - **Telegram Bot (Optional, for phone notifications & quick replies):**
@@ -82,7 +82,7 @@ Then run the built-in health check:
 .\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" doctor
 ```
 
-### Step 3 — Add a Project Partner Agent (Local Folder or GitHub Repo)
+### Step 3 — Add a Project Manager Agent (Local Folder or GitHub Repo)
 
 Your real projects stay wherever they live. If a project is on GitHub, clone it locally first (`git clone <repo-url> C:\Projects\my-app`), then register its local path:
 
@@ -178,7 +178,7 @@ Set-Location C:\Repos\agent-pm-engine
 # View all projects, tiers, next check-ins, hard deadlines, and #1 next actions
 .\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" status
 
-# Manually run one Project Partner check-in (routine prep or deep strategic challenge)
+# Manually run one Project Manager check-in (routine prep or deep strategic challenge)
 .\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" run --project my-saas
 .\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" run --project my-saas --strategic
 
