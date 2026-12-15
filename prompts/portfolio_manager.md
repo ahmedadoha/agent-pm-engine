@@ -11,7 +11,7 @@ Return **only** a valid JSON object matching this schema:
 {
   "weekly_plan_markdown": "# Weekly Portfolio Plan\n\n## Capacity...\n",
   "tier_updates": {
-    "spielnova": {
+    "my_app_pm": {
       "priority_tier": "high",
       "allowed_interval_days": [1, 3]
     }
