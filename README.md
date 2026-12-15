@@ -6,6 +6,44 @@
 
 ---
 
+## What It Looks Like
+
+*Illustrative example: the projects, tasks and files below are made up to show the experience.*
+
+**Tuesday 10:05 — a Telegram message from one of your Project Manager Agents:**
+
+```text
+[my_app_pm] Prepared launch checklist in ready_for_review/APP-01_launch_checklist.md
+(12 items, 3 marked "verify first").
+Next 15-min step: decide between the 2 pricing tiers drafted in section 3.
+```
+
+**You reply from your phone, in one line:**
+
+```text
+done APP-01                    → task marked done in TASKS.md
+snooze video_series_pm 3d      → that agent sleeps 3 days (never past a hard deadline)
+@my_app_pm focus on onboarding → agent wakes on the next hourly check with your instruction
+```
+
+**Sunday 09:00 — the Portfolio Manager writes one calm plan for the week (`WEEKLY_PLAN.md`):**
+
+```markdown
+# Weekly Portfolio Plan — 15 h available
+
+| Project      | Tier   | Hours | #1 Next Action                        |
+|--------------|--------|-------|---------------------------------------|
+| My App       | high   | 8 h   | Ship onboarding flow (hard deadline Fri) |
+| Video Series | medium | 5 h   | Record episode 4 from prepared script |
+| Side Project | paused | 0 h   | Resume after 2027-01-15               |
+
+Escalated: "Write pricing page" deferred 3 times. Re-scope or drop?
+```
+
+**What you get:** fewer things to remember, work that's already half-done when you're reminded, and one honest answer to *"what should I work on this week?"* across all your projects.
+
+---
+
 ## 1. Description
 
 When you work on multiple projects at once (a business, a software app, a video series, or a creative venture), standard AI chats wait passively for you to remember everything. **Agent PM Engine** gives **each project its own dedicated Project Manager Agent**, coordinated by one central **Portfolio Manager Agent** and a **\$0 / 0-token Python Alarm-Clock Runner**.
@@ -300,3 +338,9 @@ Set-Location C:\Repos\agent-pm-engine
 Set-Location C:\Repos\agent-pm-engine
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
