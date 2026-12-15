@@ -25,6 +25,11 @@ Proposals are grouped by priority. Each has a problem, a proposed change and whe
 
 ## P0 — Correctness: make the code enforce what the README promises
 
+> **Update 2026-12-16:** Proposals #1–#3 are approved and merged into the larger design in
+> [`DESIGN_scheduling_and_governance.md`](DESIGN_scheduling_and_governance.md)
+> (dependencies, slack, decision cards, risk-based change control and the Portfolio Charter).
+> They're kept below for reference.
+
 ### 1. Deferral counting is never done by the engine
 
 - **Problem:** `defer_count` (`engine/schemas.py:150`) is read by `_find_stuck_tasks`
