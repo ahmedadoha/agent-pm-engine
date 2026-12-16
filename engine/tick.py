@@ -24,6 +24,36 @@ class TickResult:
     nudges_queued: int = 0
 
 
+CATCH_UP_AFTER_HOURS = 3.0
+
+
+def _offline_hours(last_tick: Optional[str], now: datetime) -> float:
+    if not last_tick:
+        return 0.0
+    try:
+        last = datetime.fromisoformat(last_tick)
+    except ValueError:
+        return 0.0
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=now.tzinfo)
+    return max(0.0, (now - last).total_seconds() / 3600.0)
+
+
+def _send_catch_up(data_dir, cfg, now, offline_hours: float, caught_up: list[str], client) -> None:
+    """After the PC was asleep or off, say so once, instead of things silently running late (decision #10)."""
+    if offline_hours < CATCH_UP_AFTER_HOURS:
+        return
+    from engine.telegram_ui import deliver
+
+    state = load_state(data_dir, cfg.quiet_hours.timezone)
+    did = f"caught up on: {', '.join(caught_up)}" if caught_up else "nothing was due in the meantime"
+    deliver(
+        data_dir, state, cfg, "engine",
+        f"I was offline for about {offline_hours:.0f} hours (PC asleep or off); {did}.",
+        now, client, counts_as_nudge=False,
+    )
+
+
 def _daily_governance(data_dir, state, cfg, now, router, client) -> None:
     """Once a day: the Portfolio Manager decides what the Charter covers (before the owner's digest)."""
     from engine.charter import charter_proposal_messages, load_charter, run_governance
@@ -65,8 +95,11 @@ def run_hourly_tick(
         tz = ZoneInfo(cfg.quiet_hours.timezone)
         current_now = now or datetime.now(tz)
         state = load_state(data_dir, cfg.quiet_hours.timezone)
+        offline_hours = _offline_hours(state.last_hourly_tick, current_now)
         tg = telegram_client or TelegramClient()
-        active_router = router or LLMRouter()
+        from engine.runner import with_usage_log
+
+        active_router = with_usage_log(router or LLMRouter(), data_dir)
 
         wake_messages, _ = poll_and_apply_commands(
             data_dir=data_dir,
@@ -96,6 +129,7 @@ def run_hourly_tick(
         save_state(data_dir, state)
 
         if not due_slugs:
+            _send_catch_up(data_dir, cfg, current_now, offline_hours, [], tg)
             return TickResult(due_projects=[], llm_calls_made=0)
 
         result = TickResult(due_projects=due_slugs)
@@ -121,4 +155,5 @@ def run_hourly_tick(
                 )
                 result.nudges_sent += sent
                 result.nudges_queued += queued
+        _send_catch_up(data_dir, cfg, current_now, offline_hours, due_slugs, tg)
         return result

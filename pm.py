@@ -70,7 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("tick", help="Run hourly zero-token check (wakes only due projects)")
     sub.add_parser("doctor", help="Verify dependencies, Git health, LLM adapters, paths, and Telegram")
 
-    p_sched = sub.add_parser("schedule", help="Manage Windows Task Scheduler tasks")
+    p_sched = sub.add_parser("schedule", help="Manage automatic runs (Windows Task Scheduler, or crontab on macOS/Linux)")
     group = p_sched.add_mutually_exclusive_group(required=True)
     group.add_argument("--enable", action="store_true", help="Register hourly, logon, and weekly tasks")
     group.add_argument("--disable", action="store_true", help="Remove registered Agent PM tasks")
@@ -97,7 +97,7 @@ def _cmd_new_project(args, data_dir) -> int:
 
     cfg = load_config(data_dir)
     now = datetime.now(ZoneInfo(cfg.quiet_hours.timezone))
-    router = LLMRouter()
+    router = LLMRouter(usage_log=data_dir / "USAGE_LOG.jsonl")
 
     def show(session) -> None:
         if session.status == "questions":
@@ -261,7 +261,7 @@ def main(argv: list[str] | None = None) -> int:
         from engine.state_store import load_config
 
         cfg = load_config(data_dir)
-        router = LLMRouter()
+        router = LLMRouter(usage_log=data_dir / "USAGE_LOG.jsonl")
         with RunLock(data_dir):
             questions = charter_start(data_dir, cfg, router, None)
             answers = []
@@ -317,7 +317,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "schedule":
         action = "enable" if args.enable else ("disable" if args.disable else "status")
-        print(manage_windows_schedule(action, data_dir))
+        import os
+
+        if os.name == "nt":
+            print(manage_windows_schedule(action, data_dir))
+        else:
+            from engine.cron_scheduler import manage_cron_schedule
+
+            print(manage_cron_schedule(action, data_dir))
         return 0
 
     return 1

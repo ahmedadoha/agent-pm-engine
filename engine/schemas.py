@@ -42,6 +42,9 @@ class ModelRoleConfig(BaseModel):
     model: str
     base_url: Optional[str] = None
     api_key_env: Optional[str] = None
+    free_tier: bool = False  # true = counts usage against free limits, costs nothing
+    price_in_per_million: Optional[float] = None  # USD per million input tokens (paid APIs)
+    price_out_per_million: Optional[float] = None  # USD per million output tokens
 
 
 class ModelsConfig(BaseModel):
@@ -55,17 +58,38 @@ class ModelsConfig(BaseModel):
     # one is used if a provider fails or hits its limit. Defaults are free tiers / subscriptions.
     quick_chain: list[ModelRoleConfig] = Field(
         default_factory=lambda: [
-            ModelRoleConfig(provider="gemini", model="gemini-2.5-flash", api_key_env="GEMINI_API_KEY"),
+            ModelRoleConfig(
+                provider="gemini", model="gemini-2.5-flash", api_key_env="GEMINI_API_KEY", free_tier=True
+            ),
             ModelRoleConfig(
                 provider="openai_compat",
                 model="openai/gpt-oss-120b",
                 base_url="https://api.groq.com/openai/v1",
                 api_key_env="GROQ_API_KEY",
+                free_tier=True,
             ),
             ModelRoleConfig(provider="codex_cli", model=""),
         ]
     )
+    # Optional model per job type (routine, strategic, portfolio, onboarding, charter, governance).
+    # Unset jobs fall back to routine_partner (routine, governance) or weekly_strategic (the rest).
+    jobs: dict[str, ModelRoleConfig] = Field(default_factory=dict)
     monthly_budget_usd_cap: float = 15.0
+
+
+STRONG_JOBS = frozenset({"strategic", "portfolio", "onboarding", "charter"})
+
+
+def role_for(cfg: "PortfolioConfig", job: str, proj_cfg: Optional["ProjectConfig"] = None) -> ModelRoleConfig:
+    """Which model runs a job: project override → job setting → default by job type (decision #13)."""
+    if proj_cfg is not None:
+        if job in proj_cfg.model_overrides:
+            return proj_cfg.model_overrides[job]
+        if job == "routine" and proj_cfg.model_override is not None:
+            return proj_cfg.model_override
+    if job in cfg.models.jobs:
+        return cfg.models.jobs[job]
+    return cfg.models.weekly_strategic if job in STRONG_JOBS else cfg.models.routine_partner
 
 
 class CalendarConfig(BaseModel):
@@ -159,7 +183,8 @@ class ProjectConfig(BaseModel):
     display_name: str
     target_dir: str
     write_scope: Optional[str] = None
-    model_override: Optional[ModelRoleConfig] = None
+    model_override: Optional[ModelRoleConfig] = None  # routine check-ins (kept for compatibility)
+    model_overrides: dict[str, ModelRoleConfig] = Field(default_factory=dict)  # per job type
     enabled: bool = True
     send_drafts_to_phone: bool = True  # false = keep prepared drafts on the PC only
     brief_sha256: Optional[str] = None  # fingerprint of BRIEF.md the PM last saw

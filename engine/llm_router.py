@@ -31,6 +31,8 @@ class LLMResponse:
     provider: str
     model: str
     estimated_cost_usd: float = 0.0
+    input_tokens: Optional[int] = None
+    output_tokens: Optional[int] = None
 
 
 def locate_claude_binary() -> Optional[str]:
@@ -107,7 +109,11 @@ def call_gemini(role_cfg: ModelRoleConfig, system_prompt: str, user_prompt: str)
     parts = (candidates[0].get("content") or {}).get("parts") or []
     text = "\n".join(p["text"] for p in parts if isinstance(p, dict) and "text" in p).strip()
     cost = _estimate_cost("gemini", len(system_prompt) + len(user_prompt), len(text))
-    return LLMResponse(content=text, provider="gemini", model=role_cfg.model, estimated_cost_usd=cost)
+    usage = data.get("usageMetadata") or {}
+    return LLMResponse(
+        content=text, provider="gemini", model=role_cfg.model, estimated_cost_usd=cost,
+        input_tokens=usage.get("promptTokenCount"), output_tokens=usage.get("candidatesTokenCount"),
+    )
 
 
 def call_openai_compat(role_cfg: ModelRoleConfig, system_prompt: str, user_prompt: str) -> LLMResponse:
@@ -135,7 +141,11 @@ def call_openai_compat(role_cfg: ModelRoleConfig, system_prompt: str, user_promp
         raise LLMProviderError("OpenAI-compatible endpoint returned no choices.")
     text = ((choices[0].get("message") or {}).get("content") or "").strip()
     cost = _estimate_cost("openai_compat", len(system_prompt) + len(user_prompt), len(text))
-    return LLMResponse(content=text, provider="openai_compat", model=role_cfg.model, estimated_cost_usd=cost)
+    usage = data.get("usage") or {}
+    return LLMResponse(
+        content=text, provider="openai_compat", model=role_cfg.model, estimated_cost_usd=cost,
+        input_tokens=usage.get("prompt_tokens"), output_tokens=usage.get("completion_tokens"),
+    )
 
 
 def call_anthropic(role_cfg: ModelRoleConfig, system_prompt: str, user_prompt: str) -> LLMResponse:
@@ -160,7 +170,11 @@ def call_anthropic(role_cfg: ModelRoleConfig, system_prompt: str, user_prompt: s
     blocks = data.get("content") or []
     text = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text").strip()
     cost = _estimate_cost("anthropic", len(system_prompt) + len(user_prompt), len(text))
-    return LLMResponse(content=text, provider="anthropic", model=role_cfg.model, estimated_cost_usd=cost)
+    usage = data.get("usage") or {}
+    return LLMResponse(
+        content=text, provider="anthropic", model=role_cfg.model, estimated_cost_usd=cost,
+        input_tokens=usage.get("input_tokens"), output_tokens=usage.get("output_tokens"),
+    )
 
 
 def call_claude_cli(
@@ -242,14 +256,38 @@ def call_codex_cli(
     )
 
 
+SUBSCRIPTION_PROVIDERS = frozenset({"claude_cli", "codex_cli"})
+
+
+def price_response(role_cfg: ModelRoleConfig, resp: LLMResponse) -> float:
+    """Cost of one call: 0 for free tiers and subscriptions; settings prices × reported tokens;
+    otherwise the built-in character-based estimate."""
+    if role_cfg.free_tier or resp.provider in SUBSCRIPTION_PROVIDERS or resp.provider == "mock":
+        return 0.0
+    if (
+        role_cfg.price_in_per_million is not None
+        and role_cfg.price_out_per_million is not None
+        and resp.input_tokens is not None
+        and resp.output_tokens is not None
+    ):
+        return round(
+            (resp.input_tokens * role_cfg.price_in_per_million + resp.output_tokens * role_cfg.price_out_per_million)
+            / 1_000_000,
+            6,
+        )
+    return resp.estimated_cost_usd
+
+
 class LLMRouter:
     """Routes partner and portfolio calls with budget cap enforcement."""
 
     def __init__(
         self,
         mock_handler: Optional[Callable[[ModelRoleConfig, str, str], str]] = None,
+        usage_log: Optional[Path] = None,
     ) -> None:
         self.mock_handler = mock_handler
+        self.usage_log = usage_log  # USAGE_LOG.jsonl: one line per call (for the scorecard)
 
     def complete(
         self,
@@ -259,6 +297,7 @@ class LLMRouter:
         cwd: Optional[str] = None,
         state: Optional[PortfolioState] = None,
         monthly_budget_cap: float = 15.0,
+        job: str = "",
     ) -> LLMResponse:
         if state is not None and state.monthly_spend_usd >= monthly_budget_cap:
             raise BudgetExceededError(
@@ -281,9 +320,35 @@ class LLMRouter:
         else:
             raise LLMProviderError(f"Unsupported provider: {role_cfg.provider}")
 
+        resp.estimated_cost_usd = price_response(role_cfg, resp)
         if state is not None:
             state.monthly_spend_usd = round(state.monthly_spend_usd + resp.estimated_cost_usd, 6)
+        self._log_usage(role_cfg, resp, job)
         return resp
+
+    def _log_usage(self, role_cfg: ModelRoleConfig, resp: LLMResponse, job: str) -> None:
+        if self.usage_log is None:
+            return
+        import json
+        from datetime import datetime, timezone
+
+        entry = {
+            "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "job": job,
+            "provider": resp.provider,
+            "model": resp.model,
+            "in": resp.input_tokens,
+            "out": resp.output_tokens,
+            "cost": resp.estimated_cost_usd,
+            "free": bool(role_cfg.free_tier),
+            "subscription": resp.provider in SUBSCRIPTION_PROVIDERS,
+        }
+        try:
+            self.usage_log.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.usage_log, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry) + "\n")
+        except OSError:
+            pass
 
     def complete_chain(
         self,
@@ -298,7 +363,8 @@ class LLMRouter:
         for role_cfg in chain:
             try:
                 return self.complete(
-                    role_cfg, system_prompt, user_prompt, state=state, monthly_budget_cap=monthly_budget_cap
+                    role_cfg, system_prompt, user_prompt, state=state,
+                    monthly_budget_cap=monthly_budget_cap, job="telegram",
                 )
             except BudgetExceededError:
                 raise

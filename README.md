@@ -82,13 +82,14 @@ Instead of multiple Project Manager Agents all claiming their project is Priorit
 
 ## 2. Pre-requisites
 
-- **OS:** Windows 11 (PowerShell)
+- **OS:** Windows 11 (PowerShell; automatic runs via Task Scheduler) — or macOS / Linux (automatic runs via your crontab; the commands below are the same with `python` instead of `.\.venv\Scripts\python.exe`). Default Control Room folder: `C:\AI-Studio\PM_Data` on Windows, `~/PM_Data` elsewhere.
 - **Python:** Python `3.11+`
 - **Git:** Installed and available on `PATH`
 - **AI Provider (at least one):**
   - **Gemini API** (`GEMINI_API_KEY`) — recommended for fast, low-cost daily PM check-ins (`gemini-2.5-flash`).
   - **Claude CLI** (`claude`) — uses an existing Claude Pro/Max CLI login (`claude -p` in read-only mode) for weekly strategic reviews.
   - **OpenAI / Groq / Anthropic API** (`OPENAI_API_KEY`, `GROQ_API_KEY`, or `ANTHROPIC_API_KEY`) — optional alternatives.
+  - **Codex CLI** (`codex`, signed in with your ChatGPT plan) — optional, used as the last free fallback for understanding Telegram messages.
 - **Telegram Bot (Optional, for phone notifications & quick replies):**
   - Create a bot via `@BotFather` to get `TELEGRAM_BOT_TOKEN` and your `TELEGRAM_CHAT_ID`.
 
@@ -337,7 +338,7 @@ Set-Location C:\Repos\agent-pm-engine
 # Run one hourly check manually (costs $0 / 0 tokens if no agent is due)
 .\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" tick
 
-# Enable, inspect, or disable Windows Task Scheduler automation
+# Enable, inspect, or disable automatic runs (Task Scheduler on Windows, crontab on macOS/Linux)
 .\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" schedule --enable
 .\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" schedule --status
 .\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" schedule --disable
@@ -378,6 +379,21 @@ Set-Location C:\Repos\agent-pm-engine
    - `pause my_app_pm` → `confirm <TOKEN>` — Safely pauses the agent with 2-step confirmation.
 6. **Every Sunday at `09:00`:**
    `pm.py portfolio-review` reads all `STATUS.md` files, balances hours against your `weekly_available_hours`, updates priority tiers, and writes `C:\PM_Data\WEEKLY_PLAN.md`. A short summary is sent to Telegram with the full plan attached and two buttons: **Approve plan** or **Change something** (reply in your own words and the plan is redone).
+
+---
+
+## Measuring, Costs and Models
+
+- **Weekly scorecard** (in the Sunday message and at the end of `WEEKLY_PLAN.md`): tasks done vs. due, drafts marked useful vs. redo, hours available vs. hours the projects need, and AI usage — cost this month against your cap, free-tier calls, and how many runs used your Claude / Codex subscriptions. It only shows numbers; it never pauses or changes anything by itself.
+- **Costs** use the token counts each provider reports. Mark free-tier models with `free_tier: true` (they then cost $0 but are still counted), or set `price_in_per_million` / `price_out_per_million` for paid APIs. Every call is logged in `USAGE_LOG.jsonl`.
+- **Which model does which job** — set in `portfolio_config.yaml`:
+  ```yaml
+  models:
+    jobs:                       # optional; unset jobs use the defaults below
+      governance: {provider: "gemini", model: "gemini-2.5-flash", free_tier: true}
+  ```
+  Defaults: routine check-ins and governance → `routine_partner`; strategic reviews, the weekly plan, onboarding and the Charter → `weekly_strategic`; plain-language Telegram messages → `quick_chain`. A single project can override any job in its `config.json` (`"model_overrides": {"strategic": {...}}`).
+- **Offline catch-up:** the engine runs on your computer. If it was asleep or off for 3+ hours, the first run afterwards catches up and tells you once ("I was offline for about 14 hours; caught up on: …"). An always-on device at home (e.g. a Raspberry Pi) can run it later without code changes.
 
 ---
 

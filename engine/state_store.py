@@ -22,7 +22,7 @@ from engine.schemas import (
     atomic_write_text,
 )
 
-DEFAULT_DATA_DIR = Path(r"C:\AI-Studio\PM_Data")
+DEFAULT_DATA_DIR = Path(r"C:\AI-Studio\PM_Data") if os.name == "nt" else Path.home() / "PM_Data"
 
 
 class LockBusyError(RuntimeError):

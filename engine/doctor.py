@@ -38,12 +38,17 @@ def run_doctor(data_dir: Path) -> tuple[bool, list[str]]:
     cfg = load_config(data_dir)
 
     # 3. Configured LLM providers
-    for role_name, role_cfg in (
-        ("routine_partner", cfg.models.routine_partner),
-        ("weekly_strategic", cfg.models.weekly_strategic),
-    ):
+    roles = [("routine_partner", cfg.models.routine_partner), ("weekly_strategic", cfg.models.weekly_strategic)]
+    roles += [(f"quick_chain[{i}]", r) for i, r in enumerate(cfg.models.quick_chain)]
+    roles += [(f"jobs.{name}", r) for name, r in cfg.models.jobs.items()]
+    for role_name, role_cfg in roles:
         prov = role_cfg.provider
-        if prov == "claude_cli":
+        if prov == "codex_cli":
+            from engine.llm_router import locate_codex_binary
+
+            cli = locate_codex_binary()
+            lines.append(f"[{'OK' if cli else 'WARN'}] {role_name} (codex_cli): {cli or 'not found (optional fallback)'}")
+        elif prov == "claude_cli":
             cli = locate_claude_binary()
             ok = cli is not None
             lines.append(f"[{'OK' if ok else 'FAIL'}] {role_name} (claude_cli): {cli or 'not found'}")

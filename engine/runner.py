@@ -42,6 +42,7 @@ from engine.schemas import (
     dump_frontmatter,
     load_validated_frontmatter,
     render_tasks_markdown,
+    role_for,
 )
 from engine.state_store import (
     ValidationRollbackError,
@@ -202,6 +203,16 @@ def _deep_critical_tasks(data_dir: Path) -> list[dict]:
             if t.is_active and t.work_type == "deep" and t.id in status.critical_task_ids:
                 out.append({"project": proj_cfg.slug, "task_id": t.id, "title": t.title, "hours": t.effective_hours})
     return out
+
+
+def with_usage_log(router: LLMRouter, data_dir: Path) -> LLMRouter:
+    """Make sure every call is recorded in USAGE_LOG.jsonl (for the weekly scorecard)."""
+    if getattr(router, "usage_log", None) is None:
+        try:
+            router.usage_log = data_dir / "USAGE_LOG.jsonl"
+        except AttributeError:
+            pass
+    return router
 
 
 MAX_CARDS_PER_RUN = 2
@@ -384,12 +395,9 @@ def run_project_partner(
         "pending_changes_awaiting_approval": [describe_change(c) for c in pending_before.changes],
     }
 
-    role_cfg = (
-        cfg.models.weekly_strategic
-        if strategic
-        else (proj_cfg.model_override or cfg.models.routine_partner)
-    )
-    active_router = router or LLMRouter()
+    job = "strategic" if strategic else "routine"
+    role_cfg = role_for(cfg, job, proj_cfg)
+    active_router = with_usage_log(router or LLMRouter(), data_dir)
     llm_resp = active_router.complete(
         role_cfg=role_cfg,
         system_prompt=system_prompt,
@@ -397,6 +405,7 @@ def run_project_partner(
         cwd=proj_cfg.target_dir if role_cfg.provider == "claude_cli" else None,
         state=state,
         monthly_budget_cap=cfg.models.monthly_budget_usd_cap,
+        job=f"{job}:{slug}",
     )
 
     payload = extract_json_object(llm_resp.content)
@@ -704,6 +713,9 @@ def run_portfolio_review(
             }
         )
 
+    from engine.scorecard import compute_scorecard, scorecard_lines
+
+    scorecard = compute_scorecard(data_dir, cfg, current_now)
     system_prompt = (PROMPTS_DIR / "portfolio_manager.md").read_text(encoding="utf-8")
     user_prompt = json.dumps(
         {
@@ -717,6 +729,7 @@ def run_portfolio_review(
             else None,
             "decisions_this_week": _recent_portfolio_decisions(data_dir, current_now),
             "deep_work_needing_focus": _deep_critical_tasks(data_dir),
+            "scorecard": scorecard,
             "strategic_alerts_this_week": [a for a in state.outbox_alerts if not a.get("internal")],
             "current_plan": (data_dir / "WEEKLY_PLAN.md").read_text(encoding="utf-8")[:4000]
             if owner_instruction and (data_dir / "WEEKLY_PLAN.md").exists()
@@ -726,20 +739,26 @@ def run_portfolio_review(
         ensure_ascii=False,
     )
 
-    active_router = router or LLMRouter()
+    active_router = with_usage_log(router or LLMRouter(), data_dir)
     resp = active_router.complete(
-        role_cfg=cfg.models.weekly_strategic,
+        role_cfg=role_for(cfg, "portfolio"),
         system_prompt=system_prompt,
         user_prompt=user_prompt,
         state=state,
         monthly_budget_cap=cfg.models.monthly_budget_usd_cap,
+        job="portfolio",
     )
 
     payload = extract_json_object(resp.content)
     weekly_md = payload.get("weekly_plan_markdown") or "# Weekly Portfolio Plan\n\nNo plan generated.\n"
     weekly_path = data_dir / "WEEKLY_PLAN.md"
-    atomic_write_text(weekly_path, str(weekly_md).rstrip() + "\n")
-    state.last_weekly_summary = str(payload.get("telegram_summary") or "")[:1500]
+    card_lines = scorecard_lines(scorecard)
+    atomic_write_text(
+        weekly_path,
+        str(weekly_md).rstrip() + "\n\n## Scorecard (calculated by code)\n" + "".join(f"- {l}\n" for l in card_lines),
+    )
+    summary = str(payload.get("telegram_summary") or "").strip()[:1500]
+    state.last_weekly_summary = (summary + "\n\nScorecard:\n" + "\n".join(card_lines)).strip()
 
     tier_updates = payload.get("tier_updates") or {}
     for slug, upd in tier_updates.items():
