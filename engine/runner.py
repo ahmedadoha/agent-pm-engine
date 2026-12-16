@@ -22,6 +22,7 @@ from engine.change_control import (
 )
 from engine.critical_path import ScheduleAnalysis, analyze_schedule
 from engine.llm_router import LLMRouter
+from engine.playbook import TEXT_ONLY_MODES, build_playbook, earliest_followup
 from engine.sandbox import (
     check_target_exists,
     scan_project_readonly,
@@ -161,34 +162,6 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
     return parsed
 
 
-def _find_stuck_tasks(tasks_fm: TasksFrontmatter, now: datetime) -> tuple[list[TaskItem], list[TaskItem]]:
-    """Return (unstick_candidates, escalate_to_weekly_candidates)."""
-    unstick: list[TaskItem] = []
-    escalate: list[TaskItem] = []
-    for task in tasks_fm.tasks:
-        if task.status not in ("todo", "in_progress", "blocked"):
-            continue
-        if task.defer_count >= 3:
-            escalate.append(task)
-            continue
-        overdue_48h = False
-        if task.due_date:
-            try:
-                due_dt = (
-                    datetime.fromisoformat(f"{task.due_date}T18:00:00").replace(tzinfo=now.tzinfo)
-                    if len(task.due_date.strip()) == 10
-                    else datetime.fromisoformat(task.due_date)
-                )
-                if due_dt.tzinfo is None:
-                    due_dt = due_dt.replace(tzinfo=now.tzinfo)
-                overdue_48h = (now - due_dt) > timedelta(hours=48)
-            except ValueError:
-                overdue_48h = False
-        if task.defer_count >= 2 or overdue_48h:
-            unstick.append(task)
-    return unstick, escalate
-
-
 def run_project_partner(
     data_dir: Path,
     slug: str,
@@ -243,7 +216,10 @@ def run_project_partner(
         milestone_warning_buffer_days=cfg.schedule_bounds.milestone_warning_buffer_days,
     )
     pending_before = load_pending(data_dir, slug)
-    unstick_tasks, escalate_tasks = _find_stuck_tasks(tasks_fm, current_now)
+    project_tier = state.projects[slug].priority_tier if slug in state.projects else "medium"
+    playbook = build_playbook(tasks_fm, analysis, project_tier, current_now)
+    playbook_by_task = {item.task_id: item for item in playbook}
+    escalate_tasks = [t for t in tasks_fm.tasks if playbook_by_task.get(t.id) and playbook_by_task[t.id].mode == "escalated"]
 
     system_prompt = (PROMPTS_DIR / "project_partner.md").read_text(encoding="utf-8")
     if strategic:
@@ -252,21 +228,6 @@ def run_project_partner(
             (PROMPTS_DIR / "weekly_challenger.md").read_text(encoding="utf-8")
             + "\n\n---\n\nOutput format and change rules (shared with the Project Partner):\n\n"
             + system_prompt
-        )
-
-    unstick_block = ""
-    if unstick_tasks:
-        names = ", ".join(f"{t.id} ({t.title})" for t in unstick_tasks)
-        unstick_block = (
-            f"\nUNSTICK DIRECTIVE ACTIVE for: {names}.\n"
-            "Explain concrete impact of the delay, split the stuck task into a <=15-minute starter step, "
-            "and write a concrete starter file in prepared_draft.\n"
-        )
-    if escalate_tasks:
-        names = ", ".join(f"{t.id} ({t.title})" for t in escalate_tasks)
-        unstick_block += (
-            f"\nESCALATED TASKS (3+ deferrals — DO NOT nag user on these): {names}. "
-            "Flag for WEEKLY_PLAN.md pause/re-scope review.\n"
         )
 
     user_context = {
@@ -279,7 +240,7 @@ def run_project_partner(
         "decisions_risks": decisions_path.read_text(encoding="utf-8")[:2000] if decisions_path.exists() else "",
         "external_files_sample": [f.__dict__ for f in scan.files[:40]],
         "external_excerpts": scan.excerpts,
-        "unstick_directive": unstick_block,
+        "pm_playbook": [item.to_dict() for item in playbook],
         "schedule_analysis": analysis.to_summary(),
         "pending_changes_awaiting_approval": [describe_change(c) for c in pending_before.changes],
     }
@@ -381,9 +342,10 @@ def run_project_partner(
         )
         status_body = f"# Status — {proj_cfg.display_name}\n\n{status_fm.summary}\n"
         status_body += render_schedule_section(analysis, pending_lines, applied_lines, change_notes)
-        if escalate_tasks:
-            status_body += "\n## Escalated to Weekly Plan (3+ Deferrals)\n" + "\n".join(
-                f"- `{t.id}`: {t.title}" for t in escalate_tasks
+        if playbook:
+            status_body += "\n## PM playbook (delayed tasks)\n" + "\n".join(
+                f"- `{item.task_id}`: {item.mode}{' + execution pack' if item.deep_work else ''} — {item.basis}"
+                for item in playbook
             ) + "\n"
         atomic_write_text(status_path, dump_frontmatter(status_fm.model_dump(mode="json"), status_body))
         modified_md_paths.append(status_path)
@@ -436,6 +398,12 @@ def run_project_partner(
     )
     proj_state.pending_pm_review = decision.pending_pm_review
     proj_state.escalation_note = decision.escalation_note
+    followup = earliest_followup(tasks_fm, current_now)
+    if followup is not None and followup < decision.next_check:
+        # Check back on the promised date (blocker expected date, resume date)
+        proj_state.next_check = max(current_now + timedelta(hours=1), followup).isoformat(timespec="seconds")
+        if proj_state.snooze_until and parse_deadline(proj_state.snooze_until, tz) > followup:
+            proj_state.snooze_until = proj_state.next_check
     proj_state.wake_reason = "scheduled_partner_check"
     proj_state.set_by = "project_partner"
     state.projects[slug] = proj_state
@@ -457,9 +425,13 @@ def run_project_partner(
                 matched = next((t for t in tasks_fm.tasks if t.id == nudge_tid), None)
                 artifact_to_check = matched.artifact_file if matched else None
             ok_art, art_path, art_msg = verify_prepared_artifact(data_dir, proj_cfg, artifact_to_check)
+            mode = playbook_by_task[nudge_tid].mode if nudge_tid in playbook_by_task else None
+            if not ok_art and mode in TEXT_ONLY_MODES:
+                # A question or decision (follow-up, resume date, candor) needs no prepared file.
+                ok_art, art_path = True, None
             if ok_art:
                 nudge_text = raw_nudge
-                written_artifact_path = art_path
+                written_artifact_path = art_path or written_artifact_path
                 if nudge_tid:
                     for t in tasks_fm.tasks:
                         if t.id == nudge_tid:

@@ -15,7 +15,13 @@ from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
-from engine.owner_actions import decide_change, defer_task, list_pending_changes, mark_task_done
+from engine.owner_actions import (
+    decide_change,
+    defer_task,
+    list_pending_changes,
+    mark_task_done,
+    set_task_label,
+)
 from engine.scheduler import apply_schedule_guards, parse_pace_days
 from engine.schemas import (
     PendingConfirmation,
@@ -119,6 +125,26 @@ def parse_telegram_command(text: str) -> ParsedCommand:
     if re.match(r"^(changes|pending)$", cleaned, flags=re.IGNORECASE):
         return ParsedCommand(kind="changes", raw=text)
 
+    m_blocked = re.match(
+        r"^blocked\s+([A-Za-z0-9_-]+)(?:\s+(.*?))?(?:\s+until\s+(\S+))?$", cleaned, flags=re.IGNORECASE
+    )
+    if m_blocked:
+        what = (m_blocked.group(2) or "").strip()
+        until = (m_blocked.group(3) or "").strip()
+        return ParsedCommand(kind="blocked", target=m_blocked.group(1), arg=f"{what}|{until}", raw=text)
+
+    m_unblocked = re.match(r"^(unblocked|clear)\s+([A-Za-z0-9_-]+)$", cleaned, flags=re.IGNORECASE)
+    if m_unblocked:
+        return ParsedCommand(kind="unblocked", target=m_unblocked.group(2), raw=text)
+
+    m_reason = re.match(r"^reason\s+([A-Za-z0-9_-]+)\s+(\S+)$", cleaned, flags=re.IGNORECASE)
+    if m_reason:
+        return ParsedCommand(kind="reason", target=m_reason.group(1), arg=m_reason.group(2), raw=text)
+
+    m_work = re.match(r"^(deep|normal)\s+([A-Za-z0-9_-]+)$", cleaned, flags=re.IGNORECASE)
+    if m_work:
+        return ParsedCommand(kind="work_type", target=m_work.group(2), arg=m_work.group(1).lower(), raw=text)
+
     m_snooze = re.match(r"^snooze\s+([A-Za-z0-9_-]+)\s+(\S+)$", cleaned, flags=re.IGNORECASE)
     if m_snooze:
         return ParsedCommand(
@@ -200,6 +226,23 @@ def poll_and_apply_commands(
                         data_dir, cmd.target, approve=cmd.kind == "approve", now=now, cfg=cfg, state=state
                     )
                 )
+
+            elif cmd.kind == "blocked" and cmd.target and cmd.arg is not None:
+                what, until = cmd.arg.split("|", 1)
+                acks.append(
+                    set_task_label(
+                        data_dir, cmd.target, now, blocker_text=what, until=until or None, cfg=cfg, state=state
+                    )
+                )
+
+            elif cmd.kind == "unblocked" and cmd.target:
+                acks.append(set_task_label(data_dir, cmd.target, now, clear_reason=True, cfg=cfg, state=state))
+
+            elif cmd.kind == "reason" and cmd.target and cmd.arg:
+                acks.append(set_task_label(data_dir, cmd.target, now, reason=cmd.arg, cfg=cfg, state=state))
+
+            elif cmd.kind == "work_type" and cmd.target and cmd.arg:
+                acks.append(set_task_label(data_dir, cmd.target, now, work_type=cmd.arg, cfg=cfg, state=state))
 
             elif cmd.kind == "changes":
                 pending_lines = list_pending_changes(data_dir)

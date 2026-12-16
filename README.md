@@ -58,7 +58,7 @@ Every project you register gets its own independent **Project Manager Agent** th
 - **Owns `PLAN.md`, `TASKS.md`, and `DECISIONS_RISKS.md`:** Tracks your scope, milestones, deadlines, and risks, while separating `verified` facts from `assumed` guesses.
 - **Scans Your Project Read-Only:** Reads folder structure and text/doc files (skipping `.git`, `node_modules`, `.venv`, `.env` secrets, and binary/media blobs) so it knows what actually changed.
 - **Prepares Real Work Before Nudging You (Prepared-Work Gate):** Code physically blocks the agent from sending a Telegram reminder unless it has already written a concrete, non-empty draft, checklist, script, or brief into `ready_for_review/` (or an explicit `_agent_drafts` drop-box).
-- **Unsticks Overdue Tasks Automatically:** If a task is deferred `2+` times or is more than 48 hours overdue, the agent explains the delay impact, splits it into a `<= 15`-minute starter step, and drafts the starter file. After `3` deferrals, it stops task-level nagging and escalates the task to `WEEKLY_PLAN.md`.
+- **Handles Delayed Tasks Like a Real PM:** You never have to explain why something is late. The agent works it out in a fixed order — a known block, then a priority conflict from the Portfolio Manager, otherwise it assumes you're short on time or putting it off — and acts on it: *Unblocking Mode* for blocked tasks (workaround, ready follow-up message, check back on the expected date), a decision for priority conflicts, a 70% draft when a task is unclear, a resume date when you have no time, and warm, varied persistence when you're putting it off (a 30-second A/B choice → the near-term win → honest co-founder talk after 2 explicit "later"s; after 3 it stops and raises it in `WEEKLY_PLAN.md`). Deep work (Blender, 3D, editing, complex code) is never chopped into fake small steps: you get a complete Execution Pack instead. Any reply from you, or one command, corrects its guess.
 - **Proposes Adaptive Check-In Schedules:** Suggests when to wake up next (`+1d`, `+3d`, or `snooze_until`), subject to deterministic Python safety rules (48-hour hard-deadline cap and 30-day maximum snooze ceiling).
 - **Never Touches Your Real Files:** Cannot edit or delete your Zone 3 project files, cannot spend money, and cannot pause/kill a project without your 2-step `confirm <token>` reply.
 
@@ -344,6 +344,9 @@ Set-Location C:\Repos\agent-pm-engine
 5. **You reply right from Telegram:**
    - `done APP-01` — Marks `APP-01` as `done` in `TASKS.md` (`done APP-01 2h` also records the actual hours, so estimates can improve).
    - `later APP-01 2d waiting for designer` — Records a deferral (with optional days and reason), holds back reminders for that task until then (unless its hard deadline is within 48h), and replies with the impact: which tasks move with it and whether a milestone is at risk.
+   - `blocked APP-03 waiting for designer until 2026-12-20` — Marks a task blocked (the agent switches to Unblocking Mode and checks back on that date); `unblocked APP-03` clears it.
+   - `reason APP-03 no_time` — Corrects the agent's guess (`blocked`, `priorities`, `no_time`, `putting_off`, `unclear`, `not_important`). Your label always wins over the agent's.
+   - `deep APP-03` / `normal APP-03` — Corrects whether a task is deep work.
    - `changes` — Lists task changes waiting for your approval; reply `approve C3F2A1` or `reject C3F2A1`.
    - `snooze my_app_pm 3d` — Snoozes `my_app_pm` for 3 days (automatically capped 48h before any hard deadline).
    - `@my_app_pm Focus the next sprint on onboarding` — Wakes `my_app_pm` on the next tick with your instruction.

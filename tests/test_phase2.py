@@ -47,7 +47,7 @@ class Phase2Tests(unittest.TestCase):
         self.assertIsNone(res.nudge_text)
         self.assertIn("Prepared-Work Gate", res.nudge_blocked_reason or "")
 
-    def test_prepared_work_gate_allows_valid_draft_and_unstick_mode(self) -> None:
+    def test_prepared_work_gate_allows_valid_draft_and_playbook_modes(self) -> None:
         tasks_path = self.data_dir / "projects" / "spielnova" / "TASKS.md"
         stuck_fm = TasksFrontmatter(
             project="spielnova",
@@ -98,7 +98,9 @@ class Phase2Tests(unittest.TestCase):
         self.assertEqual(res.status, "ok")
         self.assertEqual(res.nudge_text, "Prepared 15-min starter for SP-01.")
         self.assertTrue(Path(res.artifact_path).exists())
-        self.assertIn("UNSTICK DIRECTIVE ACTIVE", seen_prompts[0])
+        playbook = {p["task_id"]: p["mode"] for p in json.loads(seen_prompts[0])["pm_playbook"]}
+        self.assertEqual(playbook, {"SP-01": "candor", "SP-02": "escalated"})
+        self.assertNotIn("15-minute", seen_prompts[0])
         self.assertEqual(res.escalated_tasks, ["SP-02"])
 
     def test_portfolio_review_writes_weekly_plan_and_updates_tiers(self) -> None:
