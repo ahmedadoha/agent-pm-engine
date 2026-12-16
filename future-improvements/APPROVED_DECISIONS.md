@@ -4,6 +4,11 @@ Decisions made with the owner while walking through
 [`IMPROVEMENT_PROPOSALS.md`](IMPROVEMENT_PROPOSALS.md) one idea at a time.
 Where a decision differs from the original proposal, **this file wins**.
 
+**Implementation status (2026-12-16):** all decisions are implemented — #1–#3 in PR #5 (step 1),
+#14–#15 in PR #7 (step 2A), #4, #5, #9 in PR #8 (step 2B), #8 in PR #9 (step 3), #6, #7, #11 and the
+Charter / negotiation parts of #14–#15 in PR #10 (step 4), #10, #12, #13 in step 5. Tested with unit
+tests and mocked models only; first real run on the owner's PC still to do.
+
 | # | Proposal | Status | Date |
 | :--- | :--- | :--- | :--- |
 | 1–3 | Deferrals, task-list rewrites, engine-owned fields | Approved, merged into [`DESIGN_scheduling_and_governance.md`](DESIGN_scheduling_and_governance.md) | 2026-12-16 |

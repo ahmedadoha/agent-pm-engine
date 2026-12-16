@@ -29,6 +29,7 @@ from engine.schemas import (
     dump_frontmatter,
     load_validated_frontmatter,
     render_tasks_markdown,
+    role_for,
 )
 from engine.state_store import list_project_configs
 
@@ -176,7 +177,7 @@ def run_governance(
         "projects": projects,
     }
     resp = router.complete(
-        role_cfg=cfg.models.routine_partner,
+        role_cfg=role_for(cfg, "governance"),
         system_prompt=(PROMPTS_DIR / "governance.md").read_text(encoding="utf-8"),
         user_prompt=json.dumps(payload, ensure_ascii=False, indent=2),
         state=state,
@@ -304,7 +305,7 @@ def charter_proposal_messages(data_dir: Path) -> list:
 
 def _charter_call(cfg: PortfolioConfig, router: Any, state: Optional[PortfolioState], payload: dict) -> dict:
     resp = router.complete(
-        role_cfg=cfg.models.weekly_strategic,
+        role_cfg=role_for(cfg, "charter"),
         system_prompt=(PROMPTS_DIR / "charter.md").read_text(encoding="utf-8"),
         user_prompt=json.dumps(payload, ensure_ascii=False, indent=2),
         state=state,

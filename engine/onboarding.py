@@ -33,6 +33,7 @@ from engine.schemas import (
     atomic_write_text,
     dump_frontmatter,
     render_tasks_markdown,
+    role_for,
 )
 
 PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
@@ -95,7 +96,7 @@ def _slugify(text: str) -> str:
 def _call(cfg: PortfolioConfig, router: Any, state: Optional[PortfolioState], payload: dict) -> dict:
     system_prompt = (PROMPTS_DIR / "onboarding.md").read_text(encoding="utf-8")
     resp = router.complete(
-        role_cfg=cfg.models.weekly_strategic,  # onboarding uses the strongest model (decision #13)
+        role_cfg=role_for(cfg, "onboarding"),  # strongest model by default (decision #13)
         system_prompt=system_prompt,
         user_prompt=json.dumps(payload, ensure_ascii=False, indent=2),
         state=state,
