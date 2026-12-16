@@ -46,7 +46,18 @@ def refresh_deadline_guard(
         return
     tasks_path = data_dir / "projects" / slug / "TASKS.md"
     fm, _ = load_validated_frontmatter(tasks_path, TasksFrontmatter)
-    if clamp_to_hard_deadlines(now, proj_state, fm, cfg.schedule_bounds) and own_state:
+    changed = clamp_to_hard_deadlines(now, proj_state, fm, cfg.schedule_bounds)
+    # Also wake on the dates the PM promised to check back (blocker expected date, resume date)
+    from engine.playbook import earliest_followup
+    from engine.scheduler import parse_deadline
+
+    followup = earliest_followup(fm, now)
+    if followup is not None and parse_deadline(proj_state.next_check, now.tzinfo) > followup:
+        proj_state.next_check = max(now + timedelta(hours=1), followup).isoformat(timespec="seconds")
+        if proj_state.snooze_until and parse_deadline(proj_state.snooze_until, now.tzinfo) > followup:
+            proj_state.snooze_until = proj_state.next_check
+        changed = True
+    if changed and own_state:
         save_state(data_dir, state)
 
 
@@ -173,3 +184,84 @@ def decide_change(
         _log(data_dir, proj.slug, now, f"Could not apply {change.id}: {msg}")
         return f"Could not apply {change.id}: {msg}"
     return f"Change {change_id} not found."
+
+
+OWNER_REASONS = {
+    "blocked": "blocked",
+    "priorities": "priorities",
+    "priority": "priorities",
+    "no_time": "no_time",
+    "notime": "no_time",
+    "time": "no_time",
+    "putting_off": "putting_off",
+    "lazy": "putting_off",
+    "unclear": "unclear",
+    "not_important": "not_important",
+    "drop": "not_important",
+}
+
+
+def _parse_until(raw: Optional[str], now: datetime) -> Optional[str]:
+    """'2026-12-20' or '3d' -> ISO date string; None if missing or unreadable."""
+    if not raw:
+        return None
+    raw = raw.strip().lower()
+    if raw.endswith("d") and raw[:-1].replace(".", "", 1).isdigit():
+        return (now + timedelta(days=float(raw[:-1]))).date().isoformat()
+    try:
+        return datetime.fromisoformat(raw).date().isoformat()
+    except ValueError:
+        return None
+
+
+def set_task_label(
+    data_dir: Path,
+    task_id: str,
+    now: datetime,
+    *,
+    reason: Optional[str] = None,
+    blocker_text: Optional[str] = None,
+    until: Optional[str] = None,
+    work_type: Optional[str] = None,
+    clear_reason: bool = False,
+    cfg: Optional[PortfolioConfig] = None,
+    state: Optional[PortfolioState] = None,
+) -> str:
+    """Owner sets a label with one command. Owner labels win over AI labels (decision #15)."""
+    from engine.schemas import Blocker
+
+    found = _find_task(data_dir, task_id)
+    if not found:
+        return f"Task {task_id} not found."
+    slug, tasks_path, fm = found
+    task = next(t for t in fm.tasks if t.id.lower() == task_id.lower())
+    done: list[str] = []
+    if clear_reason:
+        task.delay_reason = None
+        task.blocker = None
+        task.reason_source = "owner"
+        if task.status == "blocked":
+            task.status = "todo"
+        done.append("cleared the delay reason")
+    if reason:
+        key = OWNER_REASONS.get(reason.strip().lower())
+        if key is None:
+            return f"Unknown reason '{reason}'. Use: blocked, priorities, no_time, putting_off, unclear, not_important."
+        task.delay_reason = key  # type: ignore[assignment]
+        task.reason_source = "owner"
+        done.append(f"reason = {key}")
+    if blocker_text is not None:
+        expected = _parse_until(until, now)
+        task.blocker = Blocker(what=blocker_text.strip() or "unspecified", expected_date=expected)
+        task.delay_reason = "blocked"
+        task.reason_source = "owner"
+        task.status = "blocked"
+        done.append(f"blocked: {task.blocker.what}" + (f" (expected {expected})" if expected else ""))
+    if work_type:
+        task.work_type = work_type  # type: ignore[assignment]
+        task.work_type_source = "owner"
+        done.append(f"work type = {work_type}")
+    atomic_write_text(tasks_path, render_tasks_markdown(fm))
+    refresh_deadline_guard(data_dir, slug, now, cfg, state)
+    _log(data_dir, slug, now, f"Owner set labels on {task.id}: {', '.join(done)}")
+    return f"{task.id}: " + ", ".join(done) + "."

@@ -26,6 +26,7 @@ from pydantic import ValidationError
 
 from engine.schemas import (
     ENGINE_OWNED_TASK_FIELDS,
+    LABEL_FIELDS,
     PendingChange,
     PendingChangesFile,
     TaskItem,
@@ -127,9 +128,16 @@ def operations_from_payload(payload: dict[str, Any], current: TasksFrontmatter) 
 # --------------------------------------------------------------------------- risk rules
 
 
+def _label_source(task: TaskItem, field_name: str) -> Optional[str]:
+    return task.work_type_source if field_name == "work_type" else task.reason_source
+
+
 def classify_field_change(task: TaskItem, field_name: str, new_value: Any) -> Level:
     if field_name in LOW_RISK_FIELDS:
         return "low"
+    if field_name in LABEL_FIELDS:
+        # The AI may set or update its own labels; changing a label the owner set needs approval.
+        return "high" if _label_source(task, field_name) == "owner" else "low"
     if field_name == "status":
         if new_value in LOW_RISK_STATUSES:
             return "low"
@@ -270,8 +278,13 @@ def apply_operations(
                 continue
             groups[classify_field_change(task, name, value)][name] = value
         if groups["low"]:
+            low_values = dict(groups["low"])
+            if "work_type" in low_values:
+                low_values["work_type_source"] = "ai"
+            if "delay_reason" in low_values or "blocker" in low_values:
+                low_values["reason_source"] = "ai"
             try:
-                updated = TaskItem.model_validate({**before, **groups["low"]})
+                updated = TaskItem.model_validate({**before, **low_values})
             except ValidationError as exc:
                 result.ignored.append(f"Invalid update for {task.id}: {exc.errors()[0]['msg']}")
             else:
@@ -348,8 +361,13 @@ def apply_pending_change(tasks: TasksFrontmatter, change: PendingChange) -> tupl
     if change.op == "remove_task":
         tasks.tasks.remove(task)
         return True, f"Removed {change.task_id}."
+    values = dict(change.changes)
+    if "work_type" in values:
+        values["work_type_source"] = "owner"  # approved by the owner
+    if "delay_reason" in values or "blocker" in values:
+        values["reason_source"] = "owner"
     try:
-        updated = TaskItem.model_validate({**current, **change.changes})
+        updated = TaskItem.model_validate({**current, **values})
     except ValidationError as exc:
         return False, f"invalid change data ({exc.errors()[0]['msg']})."
     tasks.tasks[tasks.tasks.index(task)] = updated

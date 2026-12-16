@@ -156,8 +156,21 @@ ENGINE_OWNED_TASK_FIELDS = frozenset(
         "actual_hours",
         "completed_at",
         "deferred_until",
+        "reason_source",
+        "work_type_source",
     }
 )
+
+# Labels the AI may set; an owner-set label always wins (see decision #15).
+LABEL_FIELDS = frozenset({"delay_reason", "blocker", "work_type"})
+
+DelayReason = Literal["blocked", "priorities", "no_time", "putting_off", "unclear", "not_important"]
+
+
+class Blocker(BaseModel):
+    what: str
+    who: Optional[str] = None
+    expected_date: Optional[str] = None  # when it should be unblocked (YYYY-MM-DD or ISO)
 
 
 class TaskItem(BaseModel):
@@ -175,6 +188,10 @@ class TaskItem(BaseModel):
     milestone: Optional[str] = None
     notes: str = ""
     completion_criteria: str = ""
+    # Labels (decision #15): set by the AI or the owner; the owner's label wins
+    delay_reason: Optional[DelayReason] = None
+    blocker: Optional[Blocker] = None
+    work_type: Optional[Literal["deep", "normal"]] = None
     # Engine-owned fields (see ENGINE_OWNED_TASK_FIELDS)
     defer_count: int = 0
     defer_reasons: list[str] = Field(default_factory=list)
@@ -184,6 +201,8 @@ class TaskItem(BaseModel):
     actual_hours: Optional[float] = None
     completed_at: Optional[str] = None
     deferred_until: Optional[str] = None  # set by "later <task> <N>d"; no reminders before this
+    reason_source: Optional[Literal["ai", "owner"]] = None  # who set delay_reason / blocker
+    work_type_source: Optional[Literal["ai", "owner"]] = None
 
     @property
     def effective_hours(self) -> float:
