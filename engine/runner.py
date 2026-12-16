@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from engine.change_control import (
     add_pending,
+    all_pending_ids,
     apply_operations,
     count_unanswered_reminders,
     describe_change,
@@ -27,7 +28,7 @@ from engine.sandbox import (
     verify_prepared_artifact,
     write_prepared_draft,
 )
-from engine.scheduler import apply_schedule_guards
+from engine.scheduler import apply_schedule_guards, parse_deadline
 from engine.schemas import (
     PlanFrontmatter,
     ProjectScheduleState,
@@ -107,6 +108,31 @@ def render_schedule_section(
         lines.extend(["", "## Waiting for approval"])
         lines.extend(f"- {p}" for p in pending_lines)
     return "\n".join(lines) + "\n"
+
+
+def _deferred_block_reason(
+    tasks_fm: TasksFrontmatter, task_id: Optional[str], now: datetime, deadline_buffer_hours: int
+) -> Optional[str]:
+    """Block a reminder for a task the owner deferred, unless its hard deadline is close."""
+    if not task_id:
+        return None
+    task = next((t for t in tasks_fm.tasks if t.id == task_id), None)
+    if task is None or not task.deferred_until:
+        return None
+    try:
+        until = parse_deadline(task.deferred_until, now.tzinfo)
+    except ValueError:
+        return None
+    if until <= now:
+        return None
+    if task.hard_deadline and task.due_date:
+        try:
+            due = parse_deadline(task.due_date, now.tzinfo)
+        except ValueError:
+            due = None
+        if due is not None and due - now <= timedelta(hours=deadline_buffer_hours):
+            return None  # hard deadline is close: remind anyway
+    return f"Owner deferred {task_id} until {task.deferred_until[:16]}; reminder held back."
 
 
 def append_change_log(path: Path, now: datetime, lines: list[str]) -> None:
@@ -274,6 +300,12 @@ def run_project_partner(
     )
 
     payload = extract_json_object(llm_resp.content)
+    proposed_days = payload.get("proposed_next_check_days")
+    if not isinstance(proposed_days, int) or isinstance(proposed_days, bool):
+        try:
+            proposed_days = int(proposed_days) if proposed_days is not None else None
+        except (TypeError, ValueError):
+            proposed_days = None
     written_artifact_name: Optional[str] = None
     written_artifact_path: Optional[Path] = None
 
@@ -294,7 +326,8 @@ def run_project_partner(
             tasks_fm,
             ops,
             current_now,
-            existing_change_ids={c.id for c in pending_before.changes},
+            existing_change_ids=all_pending_ids(data_dir),
+            already_pending=pending_before.changes,
         )
         new_tasks = change_result.tasks
         applied_lines = change_result.applied
@@ -330,8 +363,10 @@ def run_project_partner(
                 "summary": status_spec.get("summary", "Partner check-in completed."),
                 "hours_requested_this_week": status_spec.get("hours_requested_this_week", 1.0),
                 "urgency": status_spec.get("urgency", "medium"),
-                "proposed_next_check_days": payload.get("proposed_next_check_days"),
-                "proposed_snooze_until": payload.get("proposed_snooze_until"),
+                "proposed_next_check_days": proposed_days,
+                "proposed_snooze_until": (
+                    str(payload["proposed_snooze_until"]) if payload.get("proposed_snooze_until") else None
+                ),
                 "recommend_pause_or_kill": status_spec.get("recommend_pause_or_kill"),
                 "top_blocker": status_spec.get("top_blocker"),
                 "hours_from_tasks_this_week": hours_needed_this_week(tasks_fm, analysis),
@@ -352,6 +387,7 @@ def run_project_partner(
             ) + "\n"
         atomic_write_text(status_path, dump_frontmatter(status_fm.model_dump(mode="json"), status_body))
         modified_md_paths.append(status_path)
+        modified_md_paths.append(change_log_path)
         append_change_log(
             change_log_path,
             current_now,
@@ -374,18 +410,21 @@ def run_project_partner(
     proposed_snooze = None
     if payload.get("proposed_snooze_until"):
         raw_sn = str(payload["proposed_snooze_until"]).strip()
-        proposed_snooze = (
-            datetime.fromisoformat(f"{raw_sn}T09:00:00").replace(tzinfo=tz)
-            if len(raw_sn) == 10
-            else datetime.fromisoformat(raw_sn)
-        )
+        try:
+            proposed_snooze = (
+                datetime.fromisoformat(f"{raw_sn}T09:00:00").replace(tzinfo=tz)
+                if len(raw_sn) == 10
+                else parse_deadline(raw_sn, tz)  # also makes naive timestamps time-zone aware
+            )
+        except ValueError:
+            proposed_snooze = None  # malformed AI value: fall back to the normal interval
 
     decision = apply_schedule_guards(
         now=current_now,
         project_state=proj_state,
         tasks_fm=tasks_fm,
         bounds=cfg.schedule_bounds,
-        proposed_days=payload.get("proposed_next_check_days"),
+        proposed_days=proposed_days,
         proposed_snooze_until=proposed_snooze,
     )
     proj_state.next_check = decision.next_check.isoformat(timespec="seconds")
@@ -407,8 +446,11 @@ def run_project_partner(
     raw_nudge = (payload.get("telegram_nudge") or "").strip()
     if raw_nudge:
         nudge_tid = payload.get("nudge_task_id")
+        deferred_reason = _deferred_block_reason(tasks_fm, nudge_tid, current_now, cfg.schedule_bounds.deadline_buffer_hours)
         if nudge_tid and any(t.id == nudge_tid for t in escalate_tasks):
             nudge_blocked_reason = f"Task {nudge_tid} reached 3+ deferrals; escalated to WEEKLY_PLAN.md instead of nagging."
+        elif deferred_reason:
+            nudge_blocked_reason = deferred_reason
         else:
             artifact_to_check = written_artifact_name
             if not artifact_to_check and nudge_tid:

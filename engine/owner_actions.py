@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -14,6 +14,7 @@ from engine.change_control import (
     save_pending,
 )
 from engine.critical_path import analyze_schedule, describe_delay_impact
+from engine.scheduler import clamp_to_hard_deadlines
 from engine.schemas import (
     PortfolioConfig,
     PortfolioState,
@@ -22,7 +23,31 @@ from engine.schemas import (
     load_validated_frontmatter,
     render_tasks_markdown,
 )
-from engine.state_store import list_project_configs
+from engine.state_store import list_project_configs, load_config, load_state, save_state
+
+
+def refresh_deadline_guard(
+    data_dir: Path,
+    slug: str,
+    now: datetime,
+    cfg: Optional[PortfolioConfig] = None,
+    state: Optional[PortfolioState] = None,
+) -> None:
+    """After TASKS.md changed outside an agent run, make sure the project wakes before hard deadlines.
+
+    Pass the caller's in-memory state when it will be saved later (Telegram polling); otherwise the
+    state is loaded and saved here.
+    """
+    own_state = state is None
+    cfg = cfg or load_config(data_dir)
+    state = state or load_state(data_dir, cfg.quiet_hours.timezone)
+    proj_state = state.projects.get(slug)
+    if proj_state is None:
+        return
+    tasks_path = data_dir / "projects" / slug / "TASKS.md"
+    fm, _ = load_validated_frontmatter(tasks_path, TasksFrontmatter)
+    if clamp_to_hard_deadlines(now, proj_state, fm, cfg.schedule_bounds) and own_state:
+        save_state(data_dir, state)
 
 
 def _find_task(data_dir: Path, task_id: str) -> Optional[tuple[str, Path, TasksFrontmatter]]:
@@ -43,7 +68,12 @@ def _log(data_dir: Path, slug: str, now: datetime, line: str) -> None:
 
 
 def mark_task_done(
-    data_dir: Path, task_id: str, now: datetime, actual_hours: Optional[float] = None
+    data_dir: Path,
+    task_id: str,
+    now: datetime,
+    actual_hours: Optional[float] = None,
+    cfg: Optional[PortfolioConfig] = None,
+    state: Optional[PortfolioState] = None,
 ) -> tuple[Optional[str], str]:
     found = _find_task(data_dir, task_id)
     if not found:
@@ -56,6 +86,7 @@ def mark_task_done(
             if actual_hours is not None:
                 task.actual_hours = actual_hours
             atomic_write_text(tasks_path, render_tasks_markdown(fm))
+            refresh_deadline_guard(data_dir, slug, now, cfg, state)
             hours = f" ({actual_hours:g}h actual)" if actual_hours is not None else ""
             _log(data_dir, slug, now, f"Owner marked {task.id} done{hours}")
             return slug, f"Marked {task.id} done in {slug}{hours}."
@@ -86,7 +117,7 @@ def defer_task(
         milestone_warning_buffer_days=cfg.schedule_bounds.milestone_warning_buffer_days,
     )
     impact = describe_delay_impact(fm, analysis, task.id, days)
-    record_deferral(task, reason)
+    record_deferral(task, reason, until=now + timedelta(days=days))
     atomic_write_text(tasks_path, render_tasks_markdown(fm))
     why = f" Reason: {reason}." if reason else ""
     _log(data_dir, slug, now, f"Owner deferred {task.id} by {days:g}d (defer #{task.defer_count}).{why}")
@@ -94,7 +125,11 @@ def defer_task(
     timing = analysis.timings.get(task.id)
     if timing and timing.slack_days is not None and days > timing.slack_days and task.hard_deadline:
         hard = " ⚠ This is a hard deadline."
-    return f"Noted: {task.id} later by {days:g}d (deferral #{task.defer_count}). {impact}{hard}"
+    until = (now + timedelta(days=days)).strftime("%a %d %b %H:%M")
+    return (
+        f"Noted: {task.id} later by {days:g}d (deferral #{task.defer_count}); "
+        f"no reminders for it before {until}. {impact}{hard}"
+    )
 
 
 def list_pending_changes(data_dir: Path) -> list[str]:
@@ -105,7 +140,14 @@ def list_pending_changes(data_dir: Path) -> list[str]:
     return lines
 
 
-def decide_change(data_dir: Path, change_id: str, approve: bool, now: datetime) -> str:
+def decide_change(
+    data_dir: Path,
+    change_id: str,
+    approve: bool,
+    now: datetime,
+    cfg: Optional[PortfolioConfig] = None,
+    state: Optional[PortfolioState] = None,
+) -> str:
     cid = change_id.strip().upper()
     for proj in list_project_configs(data_dir):
         pending = load_pending(data_dir, proj.slug)
@@ -123,6 +165,7 @@ def decide_change(data_dir: Path, change_id: str, approve: bool, now: datetime) 
         if ok:
             atomic_write_text(tasks_path, render_tasks_markdown(fm))
             save_pending(data_dir, pending)
+            refresh_deadline_guard(data_dir, proj.slug, now, cfg, state)
             _log(data_dir, proj.slug, now, f"Owner approved {describe_change(change)}")
             return f"Approved. {msg}"
         # Stale or impossible: drop it so it doesn't linger, and say why.

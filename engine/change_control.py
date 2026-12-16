@@ -144,8 +144,36 @@ def classify_field_change(task: TaskItem, field_name: str, new_value: Any) -> Le
     return "high"
 
 
-def classify_new_task(fields: dict[str, Any]) -> Level:
-    return "owner" if fields.get("hard_deadline") else "low"
+SMALL_NEW_TASK_MAX_HOURS = 2.0
+
+
+def classify_new_task(fields: dict[str, Any], current: Optional[TasksFrontmatter] = None) -> Level:
+    """New tasks are auto-applied only when small and harmless (e.g. a starter step).
+
+    * owner: sets a hard deadline, or attaches to a milestone with a hard deadline
+    * high:  sets its own due date (it could jump the queue), or is bigger than 2 hours
+    * low:   everything else
+    """
+    if fields.get("hard_deadline"):
+        return "owner"
+    if current is not None and fields.get("milestone"):
+        ms = next((m for m in current.milestones if m.id == fields.get("milestone")), None)
+        if ms is not None and ms.hard_deadline:
+            return "owner"
+    if fields.get("due_date"):
+        return "high"
+    hours = fields.get("est_hours")
+    if hours is None and fields.get("est_minutes") is not None:
+        try:
+            hours = float(fields["est_minutes"]) / 60.0
+        except (TypeError, ValueError):
+            hours = None
+    try:
+        if hours is not None and float(hours) > SMALL_NEW_TASK_MAX_HOURS:
+            return "high"
+    except (TypeError, ValueError):
+        return "high"
+    return "low"
 
 
 # --------------------------------------------------------------------------- applying
@@ -153,7 +181,7 @@ def classify_new_task(fields: dict[str, Any]) -> Level:
 
 def _new_change_id(existing: set[str]) -> str:
     while True:
-        cid = "C" + secrets.token_hex(2).upper()
+        cid = "C" + secrets.token_hex(3).upper()
         if cid not in existing:
             return cid
 
@@ -164,15 +192,26 @@ def apply_operations(
     now: datetime,
     existing_change_ids: Optional[set[str]] = None,
     proposed_by: str = "project_partner",
+    already_pending: Optional[list[PendingChange]] = None,
 ) -> ChangeResult:
-    """Apply low-risk operations; return the rest as pending changes. Never drops tasks."""
+    """Apply low-risk operations; return the rest as pending changes. Never drops tasks.
+
+    Queued changes are validated now, so approving them later can't fail on bad data, and a
+    change identical to one already waiting is not queued again.
+    """
     tasks = TasksFrontmatter.model_validate(current.model_dump(mode="json"))
     by_id = {t.id: t for t in tasks.tasks}
     result = ChangeResult(tasks=tasks)
     used_ids = set(existing_change_ids or set())
     stamp = now.isoformat(timespec="seconds")
+    waiting = {(c.op, c.task_id, repr(sorted(c.changes.items()))) for c in (already_pending or [])}
 
     def queue(op: str, tid: str, changes: dict[str, Any], previous: dict[str, Any], level: Level, reason: str) -> None:
+        key = (op, tid, repr(sorted(changes.items())))
+        if key in waiting:
+            result.ignored.append(f"Same change for {tid} is already waiting for approval; not queued again.")
+            return
+        waiting.add(key)
         cid = _new_change_id(used_ids)
         used_ids.add(cid)
         result.queued.append(
@@ -201,7 +240,7 @@ def apply_operations(
                 except ValidationError as exc:
                     result.ignored.append(f"Invalid new task {op.task_id}: {exc.errors()[0]['msg']}")
                     continue
-                level = classify_new_task(op.fields)
+                level = classify_new_task(op.fields, tasks)
                 if level == "low":
                     tasks.tasks.append(new_task)
                     by_id[new_task.id] = new_task
@@ -244,6 +283,13 @@ def apply_operations(
                 )
         for level in ("high", "owner"):
             if groups[level]:
+                try:
+                    TaskItem.model_validate({**before, **groups["low"], **groups[level]})
+                except ValidationError as exc:
+                    result.ignored.append(
+                        f"Invalid proposal for {task.id} not queued: {exc.errors()[0]['msg']}"
+                    )
+                    continue
                 queue(
                     "update_task",
                     task.id,
@@ -287,7 +333,10 @@ def apply_pending_change(tasks: TasksFrontmatter, change: PendingChange) -> tupl
     if change.op == "add_task":
         if change.task_id in by_id:
             return False, f"{change.task_id} already exists; change not applied."
-        tasks.tasks.append(TaskItem.model_validate(change.changes))
+        try:
+            tasks.tasks.append(TaskItem.model_validate(change.changes))
+        except ValidationError as exc:
+            return False, f"invalid task data ({exc.errors()[0]['msg']})."
         return True, f"Added {change.task_id}."
     task = by_id.get(change.task_id)
     if task is None:
@@ -299,7 +348,10 @@ def apply_pending_change(tasks: TasksFrontmatter, change: PendingChange) -> tupl
     if change.op == "remove_task":
         tasks.tasks.remove(task)
         return True, f"Removed {change.task_id}."
-    updated = TaskItem.model_validate({**current, **change.changes})
+    try:
+        updated = TaskItem.model_validate({**current, **change.changes})
+    except ValidationError as exc:
+        return False, f"invalid change data ({exc.errors()[0]['msg']})."
     tasks.tasks[tasks.tasks.index(task)] = updated
     return True, f"Applied {change.id} to {change.task_id}."
 
@@ -337,9 +389,24 @@ def count_unanswered_reminders(tasks: TasksFrontmatter) -> list[str]:
     return counted
 
 
-def record_deferral(task: TaskItem, reason: Optional[str]) -> None:
-    """Owner said 'later': count it now, and don't count the same reminder again."""
+def all_pending_ids(data_dir: Path) -> set[str]:
+    """Change IDs waiting in every project, so new IDs are unique across the whole portfolio."""
+    ids: set[str] = set()
+    projects = data_dir / "projects"
+    if projects.exists():
+        for proj_dir in projects.iterdir():
+            if (proj_dir / "PENDING_CHANGES.json").exists():
+                ids |= {c.id for c in load_pending(data_dir, proj_dir.name).changes}
+    return ids
+
+
+def record_deferral(
+    task: TaskItem, reason: Optional[str], until: Optional[datetime] = None
+) -> None:
+    """Owner said 'later': count it now, remember until when, and don't count the same reminder again."""
     task.defer_count += 1
+    if until is not None:
+        task.deferred_until = until.isoformat(timespec="seconds")
     if reason:
         task.defer_reasons.append(reason.strip()[:200])
     if task.last_nudged:

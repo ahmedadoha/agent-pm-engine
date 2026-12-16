@@ -38,9 +38,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("portfolio-review", help="Run Portfolio Manager across all projects")
     sub.add_parser("changes", help="List task changes waiting for your approval")
     p_approve = sub.add_parser("approve", help="Approve a waiting task change")
-    p_approve.add_argument("change_id", help="Change ID, e.g. C3F2A")
+    p_approve.add_argument("change_id", help="Change ID, e.g. C3F2A1")
     p_reject = sub.add_parser("reject", help="Reject a waiting task change")
-    p_reject.add_argument("change_id", help="Change ID, e.g. C3F2A")
+    p_reject.add_argument("change_id", help="Change ID, e.g. C3F2A1")
     sub.add_parser("tick", help="Run hourly zero-token check (wakes only due projects)")
     sub.add_parser("doctor", help="Verify dependencies, Git health, LLM adapters, paths, and Telegram")
 

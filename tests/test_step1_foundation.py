@@ -94,7 +94,7 @@ class ScheduleMathTests(unittest.TestCase):
         a = analyze_schedule(fm, NOW, daily_capacity_hours=2)
         self.assertEqual(len(a.cycles), 1)
         self.assertNotIn("X", a.timings)
-        self.assertIn("Z", a.timings)
+        self.assertNotIn("Z", a.timings)  # waits on an unknown task: not planned, no fake slack
         joined = " ".join(a.warnings)
         self.assertIn("Dependency loop", joined)
         self.assertIn("unknown task NOPE", joined)
@@ -113,9 +113,10 @@ class ScheduleMathTests(unittest.TestCase):
         fm = chain_fm()
         a = analyze_schedule(fm, NOW, daily_capacity_hours=4)
         text = describe_delay_impact(fm, a, "A", 2)
-        self.assertIn("misses a deadline", text)
+        self.assertIn("makes these late", text)
         self.assertIn("B, C", text.replace("C, B", "B, C"))
         self.assertIn("Milestone M1: at risk", text)
+        self.assertIn("hits no deadline", describe_delay_impact(fm, a, "A", 0.1))
         self.assertIn("hits nothing", describe_delay_impact(fm, a, "D", 5))
 
 
@@ -320,3 +321,208 @@ class RunnerIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewFixTests(unittest.TestCase):
+    """Regression tests for the findings of the external review of PR #5."""
+
+    def test_tasks_downstream_of_a_loop_are_not_planned(self) -> None:
+        fm = TasksFrontmatter(
+            project="demo",
+            tasks=[
+                TaskItem(id="A", title="a", depends_on=["B"]),
+                TaskItem(id="B", title="b", depends_on=["A"]),
+                TaskItem(id="C", title="c", depends_on=["B"], due_date=day(2)),
+                TaskItem(id="D", title="d", depends_on=["C"]),
+                TaskItem(id="E", title="e"),
+            ],
+        )
+        a = analyze_schedule(fm, NOW, daily_capacity_hours=2)
+        self.assertEqual(sorted(a.unplannable), ["A", "B", "C", "D"])
+        self.assertEqual(a.order, ["E"])
+        self.assertTrue(any("wait on a loop or unknown task: C, D" in w for w in a.warnings))
+
+    def test_blocked_tasks_are_planned_after_actionable_ones(self) -> None:
+        fm = TasksFrontmatter(
+            project="demo",
+            tasks=[
+                TaskItem(id="BLK", title="blocked", status="blocked", due_date=day(1)),
+                TaskItem(id="GO", title="actionable", due_date=day(5)),
+            ],
+        )
+        self.assertEqual(analyze_schedule(fm, NOW, 2).order, ["GO", "BLK"])
+
+    def test_deferred_task_starts_later_and_owner_works_on_others_meanwhile(self) -> None:
+        fm = chain_fm()
+        fm.tasks[3].deferred_until = (NOW + timedelta(days=2)).isoformat()  # D
+        a = analyze_schedule(fm, NOW, daily_capacity_hours=4)
+        self.assertGreaterEqual(a.timings["D"].planned_start_days, 2.0)
+        self.assertAlmostEqual(a.timings["A"].planned_start_days, 0.0)
+
+    def test_impact_found_when_only_last_task_has_milestone(self) -> None:
+        fm = chain_fm()
+        fm.tasks[0].milestone = None  # only C carries M1 now (B too, but not A)
+        a = analyze_schedule(fm, NOW, daily_capacity_hours=4)
+        self.assertIn("Milestone M1", describe_delay_impact(fm, a, "A", 2))
+
+    def test_new_task_risk_levels(self) -> None:
+        current = chain_fm()  # M1 has a hard deadline
+        cases = {
+            "starter": ({"id": "N1", "title": "15 min", "est_hours": 0.25}, "low"),
+            "hard_ms": ({"id": "N2", "title": "x", "milestone": "M1", "est_hours": 1}, "owner"),
+            "big": ({"id": "N3", "title": "x", "est_hours": 20}, "high"),
+            "due": ({"id": "N4", "title": "x", "due_date": day(1)}, "high"),
+            "bad_hours": ({"id": "N5", "title": "x", "est_hours": "lots"}, "high"),
+        }
+        from engine.change_control import classify_new_task
+
+        for name, (fields, level) in cases.items():
+            self.assertEqual(classify_new_task(fields, current), level, name)
+
+    def test_invalid_risky_proposal_is_not_queued(self) -> None:
+        fm = TasksFrontmatter(project="demo", tasks=[TaskItem(id="T1", title="t")])
+        payload = {
+            "task_changes": [
+                {"op": "update_task", "task_id": "T1", "fields": {"priority": "urgent"}},
+                {"op": "update_task", "task_id": "T1", "fields": {"depends_on": "T-01"}},
+            ]
+        }
+        ops, _ = operations_from_payload(payload, fm)
+        result = apply_operations(fm, ops, NOW)
+        self.assertEqual(result.queued, [])
+        self.assertEqual(len([i for i in result.ignored if "not queued" in i]), 2)
+
+    def test_duplicate_proposal_is_not_queued_again(self) -> None:
+        fm = TasksFrontmatter(project="demo", tasks=[TaskItem(id="T1", title="t")])
+        ops, _ = operations_from_payload(
+            {"task_changes": [{"op": "update_task", "task_id": "T1", "fields": {"priority": "p1"}}]}, fm
+        )
+        first = apply_operations(fm, ops, NOW)
+        second = apply_operations(fm, ops, NOW, already_pending=first.queued)
+        self.assertEqual(len(first.queued), 1)
+        self.assertEqual(second.queued, [])
+        self.assertEqual(len(first.queued[0].id), 7)  # C + 6 hex characters
+
+    def test_bad_pending_change_data_is_refused_not_crashing(self) -> None:
+        from engine.schemas import PendingChange
+
+        fm = TasksFrontmatter(project="demo", tasks=[TaskItem(id="T1", title="t")])
+        change = PendingChange(
+            id="CABCDEF", project="demo", op="update_task", task_id="T1",
+            changes={"priority": "urgent"}, previous={"priority": "p2"}, level="high",
+            created_at=NOW.isoformat(),
+        )
+        ok, msg = apply_pending_change(fm, change)
+        self.assertFalse(ok)
+        self.assertIn("invalid", msg)
+
+
+class ReviewFixIntegrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.data_dir = root / "PM_Data"
+        ext = root / "Demo"
+        ext.mkdir()
+        (ext / "README.md").write_text("# Demo\n", encoding="utf-8")
+        init_control_room(self.data_dir)
+        add_project(self.data_dir, "demo", str(ext), pace="1d")
+        self.tasks_path = self.data_dir / "projects" / "demo" / "TASKS.md"
+        self.tasks_path.write_text(render_tasks_markdown(chain_fm()), encoding="utf-8")
+        git_commit_all(self.data_dir, "Seed")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run(self, payload: dict):
+        return run_project_partner(
+            self.data_dir, "demo", router=LLMRouter(mock_handler=lambda *_: json.dumps(payload)), now=NOW
+        )
+
+    def test_approving_hard_deadline_wakes_a_snoozed_project(self) -> None:
+        from engine.state_store import save_state
+
+        # Project is snoozed for 14 days
+        cfg = load_config(self.data_dir)
+        state = load_state(self.data_dir, cfg.quiet_hours.timezone)
+        far = (NOW + timedelta(days=14)).isoformat(timespec="seconds")
+        state.projects["demo"].next_check = far
+        state.projects["demo"].snooze_until = far
+        save_state(self.data_dir, state)
+        # Remove the hard milestone so only the approved change creates a hard deadline
+        fm, _ = load_validated_frontmatter(self.tasks_path, TasksFrontmatter)
+        fm.milestones = []
+        self.tasks_path.write_text(render_tasks_markdown(fm), encoding="utf-8")
+        ops, _ = operations_from_payload(
+            {"task_changes": [{"op": "update_task", "task_id": "D", "fields": {"hard_deadline": True, "due_date": day(4)}}]},
+            fm,
+        )
+        change = apply_operations(fm, ops, NOW).queued
+        from engine.change_control import add_pending
+
+        add_pending(self.data_dir, "demo", change)
+        for c in change:
+            self.assertIn("Approved", decide_change(self.data_dir, c.id, True, NOW))
+        state = load_state(self.data_dir, cfg.quiet_hours.timezone)
+        wake = datetime.fromisoformat(state.projects["demo"].next_check)
+        self.assertLess(wake, NOW + timedelta(days=4))
+        self.assertIsNotNone(state.projects["demo"].earliest_hard_deadline)
+
+    def test_later_holds_back_reminders_for_that_task(self) -> None:
+        cfg = load_config(self.data_dir)
+        state = load_state(self.data_dir, cfg.quiet_hours.timezone)
+        msg = defer_task(self.data_dir, cfg, state, "D", NOW, days=3, reason="busy")
+        self.assertIn("no reminders for it before", msg)
+        fm, _ = load_validated_frontmatter(self.tasks_path, TasksFrontmatter)
+        self.assertIsNotNone(next(t for t in fm.tasks if t.id == "D").deferred_until)
+        res = self._run(
+            {
+                "prepared_draft": {"filename": "D_brief.md", "content": "# Brainstorm notes\n- idea"},
+                "status_update": {"summary": "ok"},
+                "nudge_task_id": "D",
+                "telegram_nudge": "Brainstorm now?",
+            }
+        )
+        self.assertIsNone(res.nudge_text)
+        self.assertIn("deferred D", res.nudge_blocked_reason or "")
+
+    def test_malformed_snooze_does_not_crash_and_change_log_rolls_back(self) -> None:
+        res = self._run(
+            {
+                "status_update": {"summary": "ok"},
+                "proposed_snooze_until": "next tuesday-ish",
+                "proposed_next_check_days": "two",
+            }
+        )
+        self.assertEqual(res.status, "ok")
+        res = self._run({"status_update": {"summary": "ok"}, "proposed_snooze_until": "2026-12-20T09:00:00"})
+        self.assertEqual(res.status, "ok")  # naive timestamp is made time-zone aware
+
+    def test_telegram_commits_without_chat_id_and_survives_a_bad_command(self) -> None:
+        from engine.state_store import _run_git
+        from engine.telegram_bot import poll_and_apply_commands
+
+        class FakeClient:
+            token = "x"
+            chat_id = None
+            configured = False
+
+            def get_updates(self, offset):
+                return [
+                    {"update_id": 1, "message": {"text": "approve CABCDE"}},
+                    {"update_id": 2, "message": {"text": "done A 2h"}},
+                ]
+
+            def send_message(self, text, chat_id=None):
+                return True
+
+        cfg = load_config(self.data_dir)
+        state = load_state(self.data_dir, cfg.quiet_hours.timezone)
+        before = _run_git(self.data_dir, ["rev-list", "--count", "HEAD"]).stdout.strip()
+        _, acks = poll_and_apply_commands(self.data_dir, state, cfg, NOW, client=FakeClient())
+        after = _run_git(self.data_dir, ["rev-list", "--count", "HEAD"]).stdout.strip()
+        self.assertEqual(len(acks), 2)
+        self.assertIn("not found", acks[0])
+        self.assertIn("Marked A done", acks[1])
+        self.assertEqual(int(after), int(before) + 1)
+

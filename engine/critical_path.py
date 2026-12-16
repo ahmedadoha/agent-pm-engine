@@ -15,6 +15,10 @@ Model (kept deliberately simple and explainable):
   Tasks with no deadline anywhere downstream have unlimited slack (``None``).
 * A task is **critical** when its slack is below ``critical_slack_days`` (default 1 day).
   Negative slack means it is already projected to be late.
+* Tasks deferred with ``later <task> <N>d`` (``deferred_until``) don't start before that time.
+  ``blocked`` / ``snoozed`` tasks are planned after actionable ones.
+* Tasks in a dependency loop, depending on an unknown task, or depending (directly or not) on
+  such a task are **not planned** and reported, instead of being given fake slack.
 """
 
 from __future__ import annotations
@@ -54,10 +58,13 @@ class MilestoneStatus:
 class ScheduleAnalysis:
     now: datetime
     daily_capacity_hours: float
+    critical_slack_days: float = 1.0
+    milestone_warning_buffer_days: float = 3.0
     timings: dict[str, TaskTiming] = field(default_factory=dict)
     milestones: dict[str, MilestoneStatus] = field(default_factory=dict)
     order: list[str] = field(default_factory=list)  # planned order of open tasks
     cycles: list[list[str]] = field(default_factory=list)
+    unplannable: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
     @property
@@ -151,9 +158,15 @@ def analyze_schedule(
     daily_capacity_hours: float,
     critical_slack_days: float = 1.0,
     milestone_warning_buffer_days: float = 3.0,
+    not_before_days: Optional[dict[str, float]] = None,
 ) -> ScheduleAnalysis:
     capacity = daily_capacity_hours if daily_capacity_hours > 0 else 1.0
-    result = ScheduleAnalysis(now=now, daily_capacity_hours=capacity)
+    result = ScheduleAnalysis(
+        now=now,
+        daily_capacity_hours=capacity,
+        critical_slack_days=critical_slack_days,
+        milestone_warning_buffer_days=milestone_warning_buffer_days,
+    )
 
     all_ids = {t.id for t in tasks_fm.tasks}
     milestone_by_id = {m.id: m for m in tasks_fm.milestones}
@@ -161,10 +174,12 @@ def analyze_schedule(
     open_ids = {t.id for t in open_tasks}
 
     # --- Data problems -------------------------------------------------------
+    broken: set[str] = set()  # tasks that can't be planned
     for t in open_tasks:
         for dep in t.depends_on:
             if dep not in all_ids:
                 result.warnings.append(f"{t.id} depends on unknown task {dep}.")
+                broken.add(t.id)
             elif dep == t.id:
                 result.warnings.append(f"{t.id} depends on itself.")
         if t.milestone and t.milestone not in milestone_by_id:
@@ -176,6 +191,23 @@ def analyze_schedule(
     for loop in cycles:
         in_cycle.update(loop)
         result.warnings.append("Dependency loop: " + " → ".join(loop) + ".")
+    broken |= in_cycle
+
+    # Anything that depends (directly or not) on a broken task can't be planned either.
+    changed = True
+    while changed:
+        changed = False
+        for t in open_tasks:
+            if t.id not in broken and any(d in broken for d in t.depends_on if d != t.id):
+                broken.add(t.id)
+                changed = True
+    downstream = sorted(broken - in_cycle - {t.id for t in open_tasks if any(d not in all_ids for d in t.depends_on)})
+    if downstream:
+        result.warnings.append(
+            "Not planned because they wait on a loop or unknown task: " + ", ".join(downstream) + "."
+        )
+    result.unplannable = sorted(broken)
+    in_cycle = broken  # excluded from planning below
 
     plannable = [t for t in open_tasks if t.id not in in_cycle]
     by_id = {t.id: t for t in plannable}
@@ -223,9 +255,19 @@ def analyze_schedule(
     cursor = 0.0
     ready = [tid for tid, ds in remaining_deps.items() if not ds]
 
+    not_before: dict[str, float] = {}
+    for t in plannable:
+        deferred = _days_until(t.deferred_until, now) if t.deferred_until else None
+        if deferred is not None and deferred > 0:
+            not_before[t.id] = deferred
+    for tid, days in (not_before_days or {}).items():
+        if tid in by_id:
+            not_before[tid] = max(not_before.get(tid, 0.0), days)
+
     def sort_key(tid: str) -> tuple:
         lf = latest[tid]
         return (
+            by_id[tid].status in ("blocked", "snoozed"),
             lf is None,
             lf if lf is not None else 0.0,
             PRIORITY_ORDER.get(by_id[tid].priority, 1),
@@ -233,9 +275,28 @@ def analyze_schedule(
         )
 
     while ready:
+        # Agent tasks need no owner time; human tasks are available once their "not before"
+        # time is reached. If only deferred tasks are left, the owner's clock jumps ahead.
         ready.sort(key=sort_key)
-        tid = ready.pop(0)
+
+        def is_available(t: str) -> bool:
+            return by_id[t].owner == "agent" or not_before.get(t, 0.0) <= cursor + 1e-9
+
+        best = ready[0]
+        if is_available(best):
+            tid = best
+        else:
+            # The most urgent task can't start yet. Fill the gap only with work that finishes
+            # before it can start; otherwise wait for it.
+            gap_end = not_before.get(best, 0.0)
+            fits = [t for t in ready if is_available(t) and cursor + duration[t] <= gap_end + 1e-9]
+            if not fits:
+                cursor = max(cursor, gap_end)
+                continue
+            tid = fits[0]
+        ready.remove(tid)
         deps_done = max((finish[d] for d in deps[tid]), default=0.0)
+        deps_done = max(deps_done, not_before.get(tid, 0.0))
         if by_id[tid].owner == "agent":
             start[tid] = deps_done
             finish[tid] = deps_done
@@ -306,30 +367,55 @@ def analyze_schedule(
 def describe_delay_impact(
     tasks_fm: TasksFrontmatter, analysis: ScheduleAnalysis, task_id: str, delay_days: float
 ) -> str:
-    """Plain-language impact of finishing task_id `delay_days` later than planned."""
+    """Plain-language impact of starting task_id `delay_days` later than planned.
+
+    Re-runs the schedule with the task held back and compares the result, so milestone risk is
+    found even when only the last task in a chain carries the milestone.
+    """
     timing = analysis.timings.get(task_id)
     if timing is None:
         return f"{task_id} is not an open, plannable task."
-    dependents = analysis.dependents_of(tasks_fm, task_id)
+    shifted = analyze_schedule(
+        tasks_fm,
+        analysis.now,
+        analysis.daily_capacity_hours,
+        critical_slack_days=analysis.critical_slack_days,
+        milestone_warning_buffer_days=analysis.milestone_warning_buffer_days,
+        not_before_days={task_id: timing.planned_start_days + delay_days},
+    )
+    moved = [
+        tid
+        for tid in shifted.order
+        if tid != task_id
+        and tid in analysis.timings
+        and shifted.timings[tid].planned_finish_days - analysis.timings[tid].planned_finish_days > 0.01
+    ]
+    newly_late = [
+        tid
+        for tid in shifted.order
+        if tid in analysis.timings
+        and shifted.timings[tid].slack_days is not None
+        and shifted.timings[tid].slack_days < 0
+        and (analysis.timings[tid].slack_days is None or analysis.timings[tid].slack_days >= 0)
+    ]
     parts: list[str] = []
-    if timing.slack_days is None:
+    if newly_late:
+        parts.append(f"Delaying {task_id} by {delay_days:g} days makes these late: {', '.join(newly_late)}.")
+    elif timing.slack_days is None:
         parts.append(f"{task_id} has no deadline depending on it, so a {delay_days:g}-day delay hits nothing.")
-    elif delay_days <= timing.slack_days:
-        parts.append(
-            f"{task_id} has {timing.slack_days:.1f} days of slack, so a {delay_days:g}-day delay hits no deadline."
-        )
     else:
-        over = delay_days - timing.slack_days
-        parts.append(
-            f"Delaying {task_id} by {delay_days:g} days misses a deadline by about {over:.1f} days."
-        )
-    if dependents:
-        parts.append("Tasks that move with it: " + ", ".join(dependents) + ".")
-    task = next((t for t in tasks_fm.tasks if t.id == task_id), None)
-    if task and task.milestone and task.milestone in analysis.milestones:
-        ms = analysis.milestones[task.milestone]
-        if ms.buffer_days is not None and task_id in ms.chain:
-            left = ms.buffer_days - delay_days
-            state = "at risk" if left < 0 else f"{left:.1f} days of buffer left"
-            parts.append(f"Milestone {task.milestone}: {state}.")
+        parts.append(f"A {delay_days:g}-day delay of {task_id} hits no deadline.")
+    if moved:
+        parts.append("Tasks that move with it: " + ", ".join(moved) + ".")
+    for mid, before in analysis.milestones.items():
+        after = shifted.milestones.get(mid)
+        if before.buffer_days is None or after is None or after.buffer_days is None:
+            continue
+        if before.buffer_days - after.buffer_days > 0.01:
+            state = (
+                f"at risk ({abs(after.buffer_days):.1f} days late)"
+                if after.buffer_days < 0
+                else f"{after.buffer_days:.1f} days of buffer left (was {before.buffer_days:.1f})"
+            )
+            parts.append(f"Milestone {mid}: {state}.")
     return " ".join(parts)

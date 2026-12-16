@@ -209,7 +209,7 @@ Right after you run `pm.py add <agent_name>`, the engine automatically creates s
 
    **How the engine uses these fields:** on every check-in, plain Python code (no AI) works out each open task's **slack** (how many days it can slip before a deadline is hit), which tasks are **critical**, and each milestone's **buffer**. It assumes you do human tasks one after another, using your `weekly_available_hours` split across active projects. Results appear in `STATUS.md` under *Schedule*, and warnings flag dependency loops, unknown IDs, late tasks and milestones with less than 3 days of buffer (`schedule_bounds.milestone_warning_buffer_days`).
 
-   **Who may change tasks:** the agent only *proposes* changes. Small, safe ones (new tasks, estimates, notes, `todo`/`in_progress`/`blocked`) are applied and logged in `CHANGE_LOG.md`. Removing a task, marking it done, or changing priority, dependencies, milestone or a due date waits for your approval; anything touching a hard deadline is always yours. Tasks are never dropped silently. Defer counts are kept by code, not the AI: a deferral is counted when you reply `later <TASK>`. Ignored reminders stay neutral (the schedule still notices slipping dates); set `schedule_bounds.count_unanswered_reminders_as_deferrals: true` to count them too.
+   **Who may change tasks:** the agent only *proposes* changes. Small, safe ones (a new task of up to 2 hours with no own due date and not tied to a hard-deadline milestone, estimates, notes, `todo`/`in_progress`/`blocked`) are applied and logged in `CHANGE_LOG.md`. Removing a task, marking it done, or changing priority, dependencies, milestone or a due date waits for your approval; anything touching a hard deadline is always yours. Tasks are never dropped silently. Defer counts are kept by code, not the AI: a deferral is counted when you reply `later <TASK>`. Ignored reminders stay neutral (the schedule still notices slipping dates); set `schedule_bounds.count_unanswered_reminders_as_deferrals: true` to count them too.
 
 3. **`DECISIONS_RISKS.md` template** *(free-form Markdown)*:
    ```markdown
@@ -310,8 +310,8 @@ Set-Location C:\Repos\agent-pm-engine
 
 # Review task changes the agents proposed, then approve or reject them
 .\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" changes
-.\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" approve C3F2A
-.\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" reject C3F2A
+.\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" approve C3F2A1
+.\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" reject C3F2A1
 
 # Run one hourly check manually (costs $0 / 0 tokens if no agent is due)
 .\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" tick
@@ -343,8 +343,8 @@ Set-Location C:\Repos\agent-pm-engine
      > `[my_app_pm] Prepared launch checklist in ready_for_review/APP-01_launch_checklist.md. Next 15m step: review pricing tiers.`
 5. **You reply right from Telegram:**
    - `done APP-01` — Marks `APP-01` as `done` in `TASKS.md` (`done APP-01 2h` also records the actual hours, so estimates can improve).
-   - `later APP-01 2d waiting for designer` — Records a deferral (with optional days and reason) and replies with the impact: which tasks move with it and whether a milestone is at risk.
-   - `changes` — Lists task changes waiting for your approval; reply `approve C3F2A` or `reject C3F2A`.
+   - `later APP-01 2d waiting for designer` — Records a deferral (with optional days and reason), holds back reminders for that task until then (unless its hard deadline is within 48h), and replies with the impact: which tasks move with it and whether a milestone is at risk.
+   - `changes` — Lists task changes waiting for your approval; reply `approve C3F2A1` or `reject C3F2A1`.
    - `snooze my_app_pm 3d` — Snoozes `my_app_pm` for 3 days (automatically capped 48h before any hard deadline).
    - `@my_app_pm Focus the next sprint on onboarding` — Wakes `my_app_pm` on the next tick with your instruction.
    - `pause my_app_pm` → `confirm <TOKEN>` — Safely pauses the agent with 2-step confirmation.

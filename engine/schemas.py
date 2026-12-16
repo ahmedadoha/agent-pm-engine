@@ -155,6 +155,7 @@ ENGINE_OWNED_TASK_FIELDS = frozenset(
         "artifact_file",
         "actual_hours",
         "completed_at",
+        "deferred_until",
     }
 )
 
@@ -182,6 +183,7 @@ class TaskItem(BaseModel):
     artifact_file: Optional[str] = None
     actual_hours: Optional[float] = None
     completed_at: Optional[str] = None
+    deferred_until: Optional[str] = None  # set by "later <task> <N>d"; no reminders before this
 
     @property
     def effective_hours(self) -> float:
