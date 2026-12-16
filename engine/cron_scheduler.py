@@ -42,6 +42,14 @@ def _write_crontab(content: str) -> None:
 
 
 def manage_cron_schedule(action: Literal["enable", "disable", "status"], data_dir: Path) -> str:
+    import shutil
+
+    if shutil.which("crontab") is None:
+        lines = "\n".join(build_cron_lines(data_dir))
+        return (
+            "crontab isn't installed on this computer. Install cron, or add these lines to your "
+            f"scheduler by hand:\n{lines}"
+        )
     current = _read_crontab()
     if action == "status":
         ours = [line for line in current.splitlines() if TAG in line]
