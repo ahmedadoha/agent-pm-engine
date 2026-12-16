@@ -13,8 +13,8 @@ schedule_bounds:
   auto_approve_max_days: 14
   max_snooze_ceiling_days: 30
   deadline_buffer_hours: 48
-  # A reminded task still open at the next check-in counts as one deferral (false = stay neutral)
-  count_unanswered_reminders_as_deferrals: true
+  # false (default) = ignored reminders stay neutral; only "later" counts as a deferral
+  count_unanswered_reminders_as_deferrals: false
   # Warn when a milestone has less than this many days of buffer
   milestone_warning_buffer_days: 3.0
 models:

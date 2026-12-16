@@ -30,9 +30,9 @@ class ScheduleBoundsConfig(BaseModel):
     auto_approve_max_days: int = 14
     max_snooze_ceiling_days: int = 30
     deadline_buffer_hours: int = 48
-    # A reminded task that is still not done at the next check-in counts as one deferral.
-    # Open design question: set to false if unanswered reminders should stay neutral.
-    count_unanswered_reminders_as_deferrals: bool = True
+    # Owner decision (2026-12-16): unanswered reminders stay neutral; deferrals are counted only
+    # when the owner says "later". Set true to also count reminded tasks still open at the next check-in.
+    count_unanswered_reminders_as_deferrals: bool = False
     # Warn when a milestone's remaining buffer drops below this many days.
     milestone_warning_buffer_days: float = 3.0
 

@@ -257,7 +257,7 @@ class RunnerIntegrationTests(unittest.TestCase):
         self.assertEqual(res.status, "ok")
         fm, _ = load_validated_frontmatter(self.tasks_path, TasksFrontmatter)
         by_id = {t.id: t for t in fm.tasks}
-        self.assertEqual(by_id["A"].defer_count, 1)  # counted by code
+        self.assertEqual(by_id["A"].defer_count, 0)  # ignored reminder stays neutral by default
         self.assertEqual(by_id["B"].est_hours, 6)
         self.assertEqual(by_id["C"].depends_on, ["B"])  # waiting for approval
         self.assertIn("D", by_id)
@@ -272,7 +272,6 @@ class RunnerIntegrationTests(unittest.TestCase):
         self.assertGreater(status.hours_from_tasks_this_week, 0)
         self.assertIn("Waiting for approval", body)
         log = (self.data_dir / "projects" / "demo" / "CHANGE_LOG.md").read_text(encoding="utf-8")
-        self.assertIn("Deferral counted", log)
         self.assertIn("Queued for approval", log)
 
         # Owner approves one change and rejects the other
@@ -285,6 +284,24 @@ class RunnerIntegrationTests(unittest.TestCase):
         self.assertEqual(by_id["C"].depends_on, [])
         self.assertIn("D", by_id)
         self.assertEqual(load_pending(self.data_dir, "demo").changes, [])
+
+    def test_optional_counting_of_unanswered_reminders(self) -> None:
+        cfg_path = self.data_dir / "portfolio_config.yaml"
+        text = cfg_path.read_text(encoding="utf-8")
+        cfg_path.write_text(
+            text.replace("count_unanswered_reminders_as_deferrals: false", "count_unanswered_reminders_as_deferrals: true"),
+            encoding="utf-8",
+        )
+        self.assertTrue(load_config(self.data_dir).schedule_bounds.count_unanswered_reminders_as_deferrals)
+
+        def handler(_cfg, _sys, _usr) -> str:
+            return json.dumps({"status_update": {"summary": "ok"}, "proposed_next_check_days": 1})
+
+        run_project_partner(self.data_dir, "demo", router=LLMRouter(mock_handler=handler), now=NOW)
+        fm, _ = load_validated_frontmatter(self.tasks_path, TasksFrontmatter)
+        self.assertEqual(next(t for t in fm.tasks if t.id == "A").defer_count, 1)
+        log = (self.data_dir / "projects" / "demo" / "CHANGE_LOG.md").read_text(encoding="utf-8")
+        self.assertIn("Deferral counted", log)
 
     def test_owner_done_and_later(self) -> None:
         cfg = load_config(self.data_dir)
