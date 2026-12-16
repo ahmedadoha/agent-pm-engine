@@ -347,12 +347,16 @@ Set-Location C:\Repos\agent-pm-engine
    - `blocked APP-03 waiting for designer until 2026-12-20` — Marks a task blocked (the agent switches to Unblocking Mode and checks back on that date); `unblocked APP-03` clears it.
    - `reason APP-03 no_time` — Corrects the agent's guess (`blocked`, `priorities`, `no_time`, `putting_off`, `unclear`, `not_important`). Your label always wins over the agent's.
    - `deep APP-03` / `normal APP-03` — Corrects whether a task is deep work.
+   - **Or just write normally** ("push the recording to Wednesday", "the music guy is late"): the bot works out the matching action with a small free model chain (Gemini free tier → Groq free tier → Codex CLI on your ChatGPT plan) and asks **Yes / No** before doing anything. `help` lists the shortcuts; `status` gives a one-screen overview; `add <project> <task>` captures a task from your phone.
+   - **Buttons:** every reminder carries **Useful · Redo · Done · Later**. Short drafts arrive in full in the message, long ones as a preview plus the attached file, and files that can't be previewed (e.g. a `.blend`) as a short summary plus attachment (turn off per project with `"send_drafts_to_phone": false` in its `config.json`). After **Later** you can tap a reason (optional).
+   - **Decision cards:** when a critical task slips, you get one card with the impact and five options (add hours, run in parallel, cut scope, move the milestone, accept the risk); your choice is logged and the agent acts on it.
+   - **Daily digest:** once a day, all changes waiting for approval in one message with **Approve all**.
    - `changes` — Lists task changes waiting for your approval; reply `approve C3F2A1` or `reject C3F2A1`.
    - `snooze my_app_pm 3d` — Snoozes `my_app_pm` for 3 days (automatically capped 48h before any hard deadline).
    - `@my_app_pm Focus the next sprint on onboarding` — Wakes `my_app_pm` on the next tick with your instruction.
    - `pause my_app_pm` → `confirm <TOKEN>` — Safely pauses the agent with 2-step confirmation.
 6. **Every Sunday at `09:00`:**
-   `pm.py portfolio-review` reads all `STATUS.md` files, balances hours against your `weekly_available_hours`, updates priority tiers, and writes `C:\PM_Data\WEEKLY_PLAN.md`.
+   `pm.py portfolio-review` reads all `STATUS.md` files, balances hours against your `weekly_available_hours`, updates priority tiers, and writes `C:\PM_Data\WEEKLY_PLAN.md`. A short summary is sent to Telegram with the full plan attached and two buttons: **Approve plan** or **Change something** (reply in your own words and the plan is redone).
 
 ---
 

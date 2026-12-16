@@ -24,6 +24,17 @@ models:
   weekly_strategic:
     provider: "claude_cli"
     model: "sonnet"
+  # Understanding plain-language Telegram messages: free chain, tried in order
+  quick_chain:
+    - provider: "gemini"            # free tier, key from Google AI Studio
+      model: "gemini-2.5-flash"
+      api_key_env: "GEMINI_API_KEY"
+    - provider: "openai_compat"     # Groq free tier
+      model: "openai/gpt-oss-120b"
+      base_url: "https://api.groq.com/openai/v1"
+      api_key_env: "GROQ_API_KEY"
+    - provider: "codex_cli"         # Codex CLI signed in with your ChatGPT plan (slower)
+      model: ""
   monthly_budget_usd_cap: 15.0
 calendar:
   enabled: false

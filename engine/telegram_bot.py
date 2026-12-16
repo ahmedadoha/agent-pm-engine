@@ -76,6 +76,79 @@ class TelegramClient:
         res = self._call("getUpdates", {"offset": offset, "timeout": 0, "limit": 50})
         return res.get("result") or []
 
+    def send_rich(
+        self,
+        text: str,
+        buttons: Optional[list[list[dict[str, str]]]] = None,
+        chat_id: Optional[str] = None,
+    ) -> bool:
+        """sendMessage with an optional inline keyboard (rows of {text, callback_data})."""
+        target_chat = (chat_id or self.chat_id).strip()
+        if not target_chat:
+            return False
+        payload: dict[str, Any] = {"chat_id": target_chat, "text": text[:4096]}
+        if buttons:
+            payload["reply_markup"] = {"inline_keyboard": buttons}
+        try:
+            return bool(self._call("sendMessage", payload).get("ok"))
+        except (urllib.error.URLError, RuntimeError, ValueError):
+            return False
+
+    def send_document(
+        self,
+        path: Path,
+        caption: str = "",
+        buttons: Optional[list[list[dict[str, str]]]] = None,
+        chat_id: Optional[str] = None,
+    ) -> bool:
+        """sendDocument (multipart upload, stdlib only)."""
+        target_chat = (chat_id or self.chat_id).strip()
+        if not (self.token and target_chat and path.exists()):
+            return False
+        boundary = "----agentpm" + secrets.token_hex(8)
+        fields: dict[str, str] = {"chat_id": target_chat, "caption": caption[:1024]}
+        if buttons:
+            fields["reply_markup"] = json.dumps({"inline_keyboard": buttons})
+        body = b""
+        for name, value in fields.items():
+            body += (
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            ).encode("utf-8")
+        body += (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{path.name}\"\r\n"
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode("utf-8") + path.read_bytes() + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{self.token}/sendDocument",
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return bool(json.loads(resp.read().decode("utf-8")).get("ok"))
+        except (urllib.error.URLError, ValueError):
+            return False
+
+    def answer_callback(self, callback_id: str, text: str = "") -> None:
+        try:
+            self._call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text[:180]})
+        except (urllib.error.URLError, RuntimeError, ValueError):
+            pass
+
+    def download_file(self, file_id: str, max_bytes: int = 200_000) -> Optional[bytes]:
+        """Download a file the owner sent (e.g. a project brief). Returns None on failure."""
+        try:
+            info = self._call("getFile", {"file_id": file_id}).get("result") or {}
+            file_path = info.get("file_path")
+            if not file_path or int(info.get("file_size") or 0) > max_bytes:
+                return None
+            url = f"https://api.telegram.org/file/bot{self.token}/{file_path}"
+            with urllib.request.urlopen(url, timeout=30) as resp:
+                return resp.read(max_bytes + 1)[:max_bytes]
+        except (urllib.error.URLError, RuntimeError, ValueError):
+            return None
+
     def send_message(self, text: str, chat_id: Optional[str] = None) -> bool:
         target_chat = (chat_id or self.chat_id).strip()
         if not target_chat:
@@ -141,6 +214,14 @@ def parse_telegram_command(text: str) -> ParsedCommand:
     if m_reason:
         return ParsedCommand(kind="reason", target=m_reason.group(1), arg=m_reason.group(2), raw=text)
 
+    if re.match(r"^(help|\?|commands)$", cleaned, flags=re.IGNORECASE):
+        return ParsedCommand(kind="help", raw=text)
+    if re.match(r"^status$", cleaned, flags=re.IGNORECASE):
+        return ParsedCommand(kind="status", raw=text)
+    m_add = re.match(r"^add\s+([A-Za-z0-9_-]+)\s+(.+)$", cleaned, flags=re.IGNORECASE)
+    if m_add:
+        return ParsedCommand(kind="add", target=m_add.group(1).lower(), arg=m_add.group(2).strip(), raw=text)
+
     m_work = re.match(r"^(deep|normal)\s+([A-Za-z0-9_-]+)$", cleaned, flags=re.IGNORECASE)
     if m_work:
         return ParsedCommand(kind="work_type", target=m_work.group(2), arg=m_work.group(1).lower(), raw=text)
@@ -169,13 +250,172 @@ def parse_telegram_command(text: str) -> ParsedCommand:
     return ParsedCommand(kind="unknown", raw=text)
 
 
+HELP_TEXT = (
+    "You can write normally — I'll work out what you mean and ask before acting. Shortcuts:\n"
+    "done T-01 [2h] · later T-01 [3d] [reason] · blocked T-01 <what> [until <date|3d>] · unblocked T-01\n"
+    "reason T-01 no_time|priorities|putting_off|unclear|not_important · deep|normal T-01\n"
+    "add <project> <task title> · status · changes · approve <ID> · reject <ID>\n"
+    "snooze <project> 3d · @<project> <message> · pause|kill <project> → confirm <token>"
+)
+
+
+def apply_command(
+    data_dir: Path,
+    state: PortfolioState,
+    cfg: PortfolioConfig,
+    now: datetime,
+    cmd: "ParsedCommand",
+    acks: list,
+    wake_messages: dict[str, str],
+) -> None:
+    """Apply one parsed owner command (typed, tapped or confirmed from plain language)."""
+    tz = ZoneInfo(cfg.quiet_hours.timezone)
+    if cmd.kind == "help":
+        acks.append(HELP_TEXT)
+    elif cmd.kind == "status":
+        from engine.owner_actions import status_summary
+
+        acks.append(status_summary(data_dir, cfg, state))
+    elif cmd.kind == "add" and cmd.target and cmd.arg:
+        from engine.owner_actions import add_owner_task
+
+        acks.append(add_owner_task(data_dir, cmd.target, cmd.arg, now, cfg=cfg, state=state))
+    elif cmd.kind == "done" and cmd.target:
+        _slug, msg_text = mark_task_done(
+            data_dir, cmd.target, now, actual_hours=float(cmd.arg) if cmd.arg else None,
+            cfg=cfg, state=state,
+        )
+        acks.append(msg_text)
+
+    elif cmd.kind == "later" and cmd.target and cmd.arg:
+        days_raw, reason = cmd.arg.split("|", 1)
+        acks.append(
+            defer_task(data_dir, cfg, state, cmd.target, now, days=float(days_raw), reason=reason or None)
+        )
+
+    elif cmd.kind in ("approve", "reject") and cmd.target:
+        acks.append(
+            decide_change(
+                data_dir, cmd.target, approve=cmd.kind == "approve", now=now, cfg=cfg, state=state
+            )
+        )
+
+    elif cmd.kind == "blocked" and cmd.target and cmd.arg is not None:
+        what, until = cmd.arg.split("|", 1)
+        acks.append(
+            set_task_label(
+                data_dir, cmd.target, now, blocker_text=what, until=until or None, cfg=cfg, state=state
+            )
+        )
+
+    elif cmd.kind == "unblocked" and cmd.target:
+        acks.append(set_task_label(data_dir, cmd.target, now, clear_reason=True, cfg=cfg, state=state))
+
+    elif cmd.kind == "reason" and cmd.target and cmd.arg:
+        acks.append(set_task_label(data_dir, cmd.target, now, reason=cmd.arg, cfg=cfg, state=state))
+
+    elif cmd.kind == "work_type" and cmd.target and cmd.arg:
+        acks.append(set_task_label(data_dir, cmd.target, now, work_type=cmd.arg, cfg=cfg, state=state))
+
+    elif cmd.kind == "changes":
+        pending_lines = list_pending_changes(data_dir)
+        acks.append(
+            "Waiting for approval:\n" + "\n".join(pending_lines)
+            + "\nReply `approve <ID>` or `reject <ID>`."
+            if pending_lines
+            else "No changes waiting for approval."
+        )
+
+    elif cmd.kind == "snooze" and cmd.target and cmd.arg:
+        if cmd.target not in state.projects:
+            acks.append(f"Project '{cmd.target}' not found.")
+            return
+        tasks_path = data_dir / "projects" / cmd.target / "TASKS.md"
+        tasks_fm, _ = load_validated_frontmatter(tasks_path, TasksFrontmatter)
+        proposed_days = None
+        proposed_snooze = None
+        if re.match(r"^\d+d?$", cmd.arg, flags=re.IGNORECASE):
+            proposed_days = parse_pace_days(cmd.arg)
+        else:
+            raw_d = cmd.arg.strip()
+            proposed_snooze = (
+                datetime.fromisoformat(f"{raw_d}T09:00:00").replace(tzinfo=tz)
+                if len(raw_d) == 10
+                else datetime.fromisoformat(raw_d)
+            )
+        decision = apply_schedule_guards(
+            now=now,
+            project_state=state.projects[cmd.target],
+            tasks_fm=tasks_fm,
+            bounds=cfg.schedule_bounds,
+            proposed_days=proposed_days,
+            proposed_snooze_until=proposed_snooze,
+        )
+        st = state.projects[cmd.target]
+        st.next_check = decision.next_check.isoformat(timespec="seconds")
+        st.snooze_until = decision.snooze_until.isoformat(timespec="seconds") if decision.snooze_until else None
+        st.pending_pm_review = decision.pending_pm_review
+        st.escalation_note = decision.escalation_note
+        st.set_by = "telegram_snooze"
+        acks.append(f"Snoozed {cmd.target} until {st.next_check[:16]}.")
+
+    elif cmd.kind in ("pause", "kill") and cmd.target:
+        if cmd.target not in state.projects:
+            acks.append(f"Project '{cmd.target}' not found.")
+            return
+        token = secrets.token_hex(3).upper()
+        state.pending_confirmations[token] = PendingConfirmation(
+            action=cmd.kind,  # type: ignore[arg-type]
+            project=cmd.target,
+            requested_at=now.isoformat(timespec="seconds"),
+            expires_at=(now + timedelta(hours=24)).isoformat(timespec="seconds"),
+        )
+        acks.append(f"Reply `confirm {token}` within 24h to {cmd.kind} '{cmd.target}'.")
+
+    elif cmd.kind == "confirm" and cmd.target:
+        conf = state.pending_confirmations.pop(cmd.target, None)
+        if not conf:
+            acks.append(f"Confirmation token {cmd.target} not found or expired.")
+            return
+        if conf.action == "pause" and conf.project in state.projects:
+            state.projects[conf.project].priority_tier = "paused"
+            state.projects[conf.project].set_by = "telegram_confirm"
+            acks.append(f"Project '{conf.project}' paused.")
+        elif conf.action == "kill":
+            tasks_path = data_dir / "projects" / conf.project / "TASKS.md"
+            if tasks_path.exists():
+                fm, _ = load_validated_frontmatter(tasks_path, TasksFrontmatter)
+                for t in fm.tasks:
+                    if t.status != "done":
+                        t.status = "kill_requested"
+                atomic_write_text(tasks_path, render_tasks_markdown(fm))
+            if conf.project in state.projects:
+                state.projects[conf.project].priority_tier = "paused"
+            acks.append(f"Kill confirmed for '{conf.project}' (control room tasks marked kill_requested; external folder untouched).")
+
+    elif cmd.kind == "wake" and cmd.target:
+        if cmd.target not in state.projects:
+            acks.append(f"Project '{cmd.target}' not found.")
+            return
+        if state.daily_counters.wake_runs >= cfg.notifications.max_wake_runs_per_day:
+            acks.append(f"Daily wake limit ({cfg.notifications.max_wake_runs_per_day}) reached for today.")
+            return
+        state.daily_counters.wake_runs += 1
+        st = state.projects[cmd.target]
+        st.next_check = now.isoformat(timespec="seconds")
+        st.snooze_until = None
+        st.wake_reason = "user_message"
+        wake_messages[cmd.target] = cmd.arg or "User requested check-in."
+
+
 def poll_and_apply_commands(
     data_dir: Path,
     state: PortfolioState,
     cfg: PortfolioConfig,
     now: datetime,
     client: Optional[TelegramClient] = None,
-) -> tuple[dict[str, str], list[str]]:
+    router: Any = None,
+) -> tuple[dict[str, str], list[Any]]:
     """
     Poll Telegram updates, persist update_id immediately, and apply quick commands.
     Returns (wake_messages_by_slug, ack_messages).
@@ -197,145 +437,50 @@ def poll_and_apply_commands(
     acks: list[str] = []
     tz = ZoneInfo(cfg.quiet_hours.timezone)
 
+    from engine.telegram_ui import handle_callback, handle_free_text
+
+    def apply_text(command_text: str) -> None:
+        apply_command(data_dir, state, cfg, now, parse_telegram_command(command_text), acks, wake_messages)
+
     for upd in updates:
+        cq = upd.get("callback_query")
+        if cq:
+            cq_chat = str(((cq.get("message") or {}).get("chat") or {}).get("id", ""))
+            if tg.chat_id and cq_chat != tg.chat_id:
+                continue
+            if hasattr(tg, "answer_callback") and cq.get("id"):
+                tg.answer_callback(str(cq["id"]))
+            try:
+                out, wake = handle_callback(data_dir, state, cfg, now, str(cq.get("data") or ""), apply_text)
+                acks.extend(out)
+                wake_messages.update(wake)
+            except Exception as exc:  # a bad tap must not drop the rest of the batch
+                acks.append(f"Could not process that button: {exc}")
+            continue
+
         msg = upd.get("message") or {}
         if tg.chat_id and str((msg.get("chat") or {}).get("id", "")) != tg.chat_id:
             continue
-        text = str(msg.get("text") or "").strip()
+        text = str(msg.get("text") or msg.get("caption") or "").strip()
+        document = msg.get("document")
+        if document and state.awaiting_input is not None and hasattr(tg, "download_file"):
+            raw = tg.download_file(str(document.get("file_id", "")))
+            if raw:
+                text = (text + "\n\n" + raw.decode("utf-8", errors="replace")).strip()
         if not text:
             continue
         cmd = parse_telegram_command(text)
-
-        def _apply(cmd: ParsedCommand) -> None:
-            if cmd.kind == "done" and cmd.target:
-                _slug, msg_text = mark_task_done(
-                    data_dir, cmd.target, now, actual_hours=float(cmd.arg) if cmd.arg else None,
-                    cfg=cfg, state=state,
-                )
-                acks.append(msg_text)
-
-            elif cmd.kind == "later" and cmd.target and cmd.arg:
-                days_raw, reason = cmd.arg.split("|", 1)
-                acks.append(
-                    defer_task(data_dir, cfg, state, cmd.target, now, days=float(days_raw), reason=reason or None)
-                )
-
-            elif cmd.kind in ("approve", "reject") and cmd.target:
-                acks.append(
-                    decide_change(
-                        data_dir, cmd.target, approve=cmd.kind == "approve", now=now, cfg=cfg, state=state
-                    )
-                )
-
-            elif cmd.kind == "blocked" and cmd.target and cmd.arg is not None:
-                what, until = cmd.arg.split("|", 1)
-                acks.append(
-                    set_task_label(
-                        data_dir, cmd.target, now, blocker_text=what, until=until or None, cfg=cfg, state=state
-                    )
-                )
-
-            elif cmd.kind == "unblocked" and cmd.target:
-                acks.append(set_task_label(data_dir, cmd.target, now, clear_reason=True, cfg=cfg, state=state))
-
-            elif cmd.kind == "reason" and cmd.target and cmd.arg:
-                acks.append(set_task_label(data_dir, cmd.target, now, reason=cmd.arg, cfg=cfg, state=state))
-
-            elif cmd.kind == "work_type" and cmd.target and cmd.arg:
-                acks.append(set_task_label(data_dir, cmd.target, now, work_type=cmd.arg, cfg=cfg, state=state))
-
-            elif cmd.kind == "changes":
-                pending_lines = list_pending_changes(data_dir)
-                acks.append(
-                    "Waiting for approval:\n" + "\n".join(pending_lines)
-                    + "\nReply `approve <ID>` or `reject <ID>`."
-                    if pending_lines
-                    else "No changes waiting for approval."
-                )
-
-            elif cmd.kind == "snooze" and cmd.target and cmd.arg:
-                if cmd.target not in state.projects:
-                    acks.append(f"Project '{cmd.target}' not found.")
-                    return
-                tasks_path = data_dir / "projects" / cmd.target / "TASKS.md"
-                tasks_fm, _ = load_validated_frontmatter(tasks_path, TasksFrontmatter)
-                proposed_days = None
-                proposed_snooze = None
-                if re.match(r"^\d+d?$", cmd.arg, flags=re.IGNORECASE):
-                    proposed_days = parse_pace_days(cmd.arg)
-                else:
-                    raw_d = cmd.arg.strip()
-                    proposed_snooze = (
-                        datetime.fromisoformat(f"{raw_d}T09:00:00").replace(tzinfo=tz)
-                        if len(raw_d) == 10
-                        else datetime.fromisoformat(raw_d)
-                    )
-                decision = apply_schedule_guards(
-                    now=now,
-                    project_state=state.projects[cmd.target],
-                    tasks_fm=tasks_fm,
-                    bounds=cfg.schedule_bounds,
-                    proposed_days=proposed_days,
-                    proposed_snooze_until=proposed_snooze,
-                )
-                st = state.projects[cmd.target]
-                st.next_check = decision.next_check.isoformat(timespec="seconds")
-                st.snooze_until = decision.snooze_until.isoformat(timespec="seconds") if decision.snooze_until else None
-                st.pending_pm_review = decision.pending_pm_review
-                st.escalation_note = decision.escalation_note
-                st.set_by = "telegram_snooze"
-                acks.append(f"Snoozed {cmd.target} until {st.next_check[:16]}.")
-
-            elif cmd.kind in ("pause", "kill") and cmd.target:
-                if cmd.target not in state.projects:
-                    acks.append(f"Project '{cmd.target}' not found.")
-                    return
-                token = secrets.token_hex(3).upper()
-                state.pending_confirmations[token] = PendingConfirmation(
-                    action=cmd.kind,  # type: ignore[arg-type]
-                    project=cmd.target,
-                    requested_at=now.isoformat(timespec="seconds"),
-                    expires_at=(now + timedelta(hours=24)).isoformat(timespec="seconds"),
-                )
-                acks.append(f"Reply `confirm {token}` within 24h to {cmd.kind} '{cmd.target}'.")
-
-            elif cmd.kind == "confirm" and cmd.target:
-                conf = state.pending_confirmations.pop(cmd.target, None)
-                if not conf:
-                    acks.append(f"Confirmation token {cmd.target} not found or expired.")
-                    return
-                if conf.action == "pause" and conf.project in state.projects:
-                    state.projects[conf.project].priority_tier = "paused"
-                    state.projects[conf.project].set_by = "telegram_confirm"
-                    acks.append(f"Project '{conf.project}' paused.")
-                elif conf.action == "kill":
-                    tasks_path = data_dir / "projects" / conf.project / "TASKS.md"
-                    if tasks_path.exists():
-                        fm, _ = load_validated_frontmatter(tasks_path, TasksFrontmatter)
-                        for t in fm.tasks:
-                            if t.status != "done":
-                                t.status = "kill_requested"
-                        atomic_write_text(tasks_path, render_tasks_markdown(fm))
-                    if conf.project in state.projects:
-                        state.projects[conf.project].priority_tier = "paused"
-                    acks.append(f"Kill confirmed for '{conf.project}' (control room tasks marked kill_requested; external folder untouched).")
-
-            elif cmd.kind == "wake" and cmd.target:
-                if cmd.target not in state.projects:
-                    acks.append(f"Project '{cmd.target}' not found.")
-                    return
-                if state.daily_counters.wake_runs >= cfg.notifications.max_wake_runs_per_day:
-                    acks.append(f"Daily wake limit ({cfg.notifications.max_wake_runs_per_day}) reached for today.")
-                    return
-                state.daily_counters.wake_runs += 1
-                st = state.projects[cmd.target]
-                st.next_check = now.isoformat(timespec="seconds")
-                st.snooze_until = None
-                st.wake_reason = "user_message"
-                wake_messages[cmd.target] = cmd.arg or "User requested check-in."
+        if cmd.kind == "unknown":
+            try:
+                out, wake = handle_free_text(data_dir, state, cfg, now, text, router, tg)
+                acks.extend(out)
+                wake_messages.update(wake)
+            except Exception as exc:
+                acks.append(f"Could not process '{text[:40]}': {exc}")
+            continue
 
         try:
-            _apply(cmd)
+            apply_command(data_dir, state, cfg, now, cmd, acks, wake_messages)
         except Exception as exc:  # one bad command must not drop the rest of the batch
             acks.append(f"Could not process '{text[:40]}': {exc}")
 
@@ -345,7 +490,10 @@ def poll_and_apply_commands(
         git_commit_all(data_dir, "Telegram command updates")
     if acks and tg.configured:
         for ack in acks:
-            tg.send_message(ack)
+            if isinstance(ack, tuple):
+                tg.send_rich(ack[0], ack[1])
+            else:
+                tg.send_message(ack)
     return wake_messages, acks
 
 

@@ -204,6 +204,44 @@ def call_claude_cli(
     )
 
 
+def locate_codex_binary() -> Optional[str]:
+    import shutil
+
+    return shutil.which("codex")
+
+
+def call_codex_cli(
+    role_cfg: ModelRoleConfig,
+    system_prompt: str,
+    user_prompt: str,
+    timeout_seconds: int = 180,
+) -> LLMResponse:
+    """Codex CLI signed in with the owner's ChatGPT plan: read-only sandbox, prompt on stdin."""
+    binary = locate_codex_binary()
+    if not binary:
+        raise LLMProviderError("Codex CLI not found on PATH.")
+    cmd = [binary, "exec", "--skip-git-repo-check", "--sandbox", "read-only"]
+    if role_cfg.model:
+        cmd.extend(["--model", role_cfg.model])
+    cmd.append("-")  # read the prompt from stdin
+    proc = subprocess.run(
+        cmd,
+        input=f"{system_prompt}\n\n---\n\n{user_prompt}",
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=timeout_seconds,
+    )
+    if proc.returncode != 0:
+        raise LLMProviderError(f"Codex CLI exited {proc.returncode}: {(proc.stderr or '').strip()[:400]}")
+    return LLMResponse(
+        content=(proc.stdout or "").strip(),
+        provider="codex_cli",
+        model=role_cfg.model,
+        estimated_cost_usd=0.0,
+    )
+
+
 class LLMRouter:
     """Routes partner and portfolio calls with budget cap enforcement."""
 
@@ -238,9 +276,32 @@ class LLMRouter:
             resp = call_anthropic(role_cfg, system_prompt, user_prompt)
         elif role_cfg.provider == "claude_cli":
             resp = call_claude_cli(role_cfg, system_prompt, user_prompt, cwd=cwd)
+        elif role_cfg.provider == "codex_cli":
+            resp = call_codex_cli(role_cfg, system_prompt, user_prompt)
         else:
             raise LLMProviderError(f"Unsupported provider: {role_cfg.provider}")
 
         if state is not None:
             state.monthly_spend_usd = round(state.monthly_spend_usd + resp.estimated_cost_usd, 6)
         return resp
+
+    def complete_chain(
+        self,
+        chain: list[ModelRoleConfig],
+        system_prompt: str,
+        user_prompt: str,
+        state: Optional[PortfolioState] = None,
+        monthly_budget_cap: float = 15.0,
+    ) -> LLMResponse:
+        """Try each provider in order; move to the next one when a provider fails or hits a limit."""
+        errors: list[str] = []
+        for role_cfg in chain:
+            try:
+                return self.complete(
+                    role_cfg, system_prompt, user_prompt, state=state, monthly_budget_cap=monthly_budget_cap
+                )
+            except BudgetExceededError:
+                raise
+            except Exception as exc:  # provider down, missing key, rate limit, CLI missing …
+                errors.append(f"{role_cfg.provider}: {exc}")
+        raise LLMProviderError("All providers in the chain failed: " + " | ".join(errors))
