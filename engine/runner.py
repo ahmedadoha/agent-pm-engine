@@ -10,6 +10,16 @@ from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
+from engine.change_control import (
+    add_pending,
+    apply_operations,
+    count_unanswered_reminders,
+    describe_change,
+    load_pending,
+    operations_from_payload,
+    pending_path,
+)
+from engine.critical_path import ScheduleAnalysis, analyze_schedule
 from engine.llm_router import LLMRouter
 from engine.sandbox import (
     check_target_exists,
@@ -52,6 +62,60 @@ class PartnerRunResult:
     nudge_blocked_reason: Optional[str] = None
     artifact_path: Optional[str] = None
     escalated_tasks: list[str] = field(default_factory=list)
+    applied_changes: list[str] = field(default_factory=list)
+    queued_changes: list[str] = field(default_factory=list)
+    schedule_warnings: list[str] = field(default_factory=list)
+
+
+def project_daily_capacity_hours(cfg, state) -> float:
+    """Owner hours per calendar day for one project: weekly hours split across active projects."""
+    active = [st for st in state.projects.values() if st.priority_tier != "paused"]
+    share = cfg.weekly_available_hours / max(1, len(active))
+    return max(0.1, share / 7.0)
+
+
+def hours_needed_this_week(tasks_fm: TasksFrontmatter, analysis: ScheduleAnalysis) -> float:
+    """Owner hours for open human tasks that are critical or must finish within 7 days."""
+    total = 0.0
+    for task in tasks_fm.tasks:
+        timing = analysis.timings.get(task.id)
+        if timing is None or task.owner != "human":
+            continue
+        due_soon = timing.latest_finish_days is not None and timing.latest_finish_days <= 7
+        if timing.critical or due_soon:
+            total += task.effective_hours
+    return round(total, 2)
+
+
+def render_schedule_section(
+    analysis: ScheduleAnalysis, pending_lines: list[str], applied: list[str], notes: list[str]
+) -> str:
+    lines = ["", "## Schedule (calculated by code)"]
+    crit = analysis.critical_task_ids
+    lines.append(f"- Critical tasks: {', '.join(crit) if crit else 'none'}")
+    for mid, ms in analysis.milestones.items():
+        buf = "no due date" if ms.buffer_days is None else f"{ms.buffer_days:.1f} days buffer"
+        chain = " → ".join(ms.chain) if ms.chain else "no open tasks"
+        lines.append(f"- Milestone {mid}: {buf} (chain: {chain})")
+    for w in analysis.warnings:
+        lines.append(f"- ⚠ {w}")
+    if applied or notes:
+        lines.extend(["", "## Changes applied automatically this run"])
+        lines.extend(f"- {a}" for a in applied)
+        lines.extend(f"- {n}" for n in notes)
+    if pending_lines:
+        lines.extend(["", "## Waiting for approval"])
+        lines.extend(f"- {p}" for p in pending_lines)
+    return "\n".join(lines) + "\n"
+
+
+def append_change_log(path: Path, now: datetime, lines: list[str]) -> None:
+    if not lines:
+        return
+    existing = path.read_text(encoding="utf-8") if path.exists() else "# Change Log\n\n"
+    stamp = now.isoformat(timespec="minutes")
+    entry = "".join(f"- {stamp} {line}\n" for line in lines)
+    atomic_write_text(path, existing.rstrip("\n") + "\n" + entry)
 
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -132,10 +196,37 @@ def run_project_partner(
 
     plan_fm, plan_body = load_validated_frontmatter(plan_path, PlanFrontmatter)
     tasks_fm, _ = load_validated_frontmatter(tasks_path, TasksFrontmatter)
+    change_log_path = proj_dir / "CHANGE_LOG.md"
+
+    # Deterministic deferral counting (engine code, never the AI)
+    if cfg.schedule_bounds.count_unanswered_reminders_as_deferrals:
+        counted = count_unanswered_reminders(tasks_fm)
+        if counted:
+            atomic_write_text(tasks_path, render_tasks_markdown(tasks_fm))
+            append_change_log(
+                change_log_path,
+                current_now,
+                [f"Deferral counted (reminded, still open): {tid}" for tid in counted],
+            )
+
+    daily_capacity = project_daily_capacity_hours(cfg, state)
+    analysis = analyze_schedule(
+        tasks_fm,
+        current_now,
+        daily_capacity,
+        milestone_warning_buffer_days=cfg.schedule_bounds.milestone_warning_buffer_days,
+    )
+    pending_before = load_pending(data_dir, slug)
     unstick_tasks, escalate_tasks = _find_stuck_tasks(tasks_fm, current_now)
 
-    prompt_file = "weekly_challenger.md" if strategic else "project_partner.md"
-    system_prompt = (PROMPTS_DIR / prompt_file).read_text(encoding="utf-8")
+    system_prompt = (PROMPTS_DIR / "project_partner.md").read_text(encoding="utf-8")
+    if strategic:
+        # The challenger prompt refers to the partner schema, so send both.
+        system_prompt = (
+            (PROMPTS_DIR / "weekly_challenger.md").read_text(encoding="utf-8")
+            + "\n\n---\n\nOutput format and change rules (shared with the Project Partner):\n\n"
+            + system_prompt
+        )
 
     unstick_block = ""
     if unstick_tasks:
@@ -163,6 +254,8 @@ def run_project_partner(
         "external_files_sample": [f.__dict__ for f in scan.files[:40]],
         "external_excerpts": scan.excerpts,
         "unstick_directive": unstick_block,
+        "schedule_analysis": analysis.to_summary(),
+        "pending_changes_awaiting_approval": [describe_change(c) for c in pending_before.changes],
     }
 
     role_cfg = (
@@ -192,19 +285,42 @@ def run_project_partner(
         )
 
     modified_md_paths: list[Path] = []
+    change_notes: list[str] = []
+    applied_lines: list[str] = []
+    queued = []
     try:
-        if isinstance(payload.get("tasks"), list):
-            new_tasks = TasksFrontmatter.model_validate({"project": slug, "tasks": payload["tasks"]})
-            if written_artifact_name:
-                target_tid = payload.get("nudge_task_id")
-                for t in new_tasks.tasks:
-                    if (target_tid and t.id == target_tid) or (not target_tid and t.status in ("todo", "in_progress")):
-                        if not t.artifact_file:
-                            t.artifact_file = written_artifact_name
-                        break
+        ops, change_notes = operations_from_payload(payload, tasks_fm)
+        change_result = apply_operations(
+            tasks_fm,
+            ops,
+            current_now,
+            existing_change_ids={c.id for c in pending_before.changes},
+        )
+        new_tasks = change_result.tasks
+        applied_lines = change_result.applied
+        change_notes = change_notes + change_result.ignored
+        queued = change_result.queued
+        if written_artifact_name:
+            target_tid = payload.get("nudge_task_id")
+            for t in new_tasks.tasks:
+                if (target_tid and t.id == target_tid) or (not target_tid and t.status in ("todo", "in_progress")):
+                    if not t.artifact_file:
+                        t.artifact_file = written_artifact_name
+                    break
+        if ops or written_artifact_name:
             atomic_write_text(tasks_path, render_tasks_markdown(new_tasks))
             modified_md_paths.append(tasks_path)
-            tasks_fm = new_tasks
+        tasks_fm = new_tasks
+        pending_after = add_pending(data_dir, slug, queued)
+        if queued:
+            modified_md_paths.append(pending_path(data_dir, slug))
+        analysis = analyze_schedule(
+            tasks_fm,
+            current_now,
+            daily_capacity,
+            milestone_warning_buffer_days=cfg.schedule_bounds.milestone_warning_buffer_days,
+        )
+        pending_lines = [describe_change(c) for c in pending_after.changes]
 
         status_spec = payload.get("status_update") or {}
         status_fm = StatusFrontmatter.model_validate(
@@ -218,15 +334,31 @@ def run_project_partner(
                 "proposed_snooze_until": payload.get("proposed_snooze_until"),
                 "recommend_pause_or_kill": status_spec.get("recommend_pause_or_kill"),
                 "top_blocker": status_spec.get("top_blocker"),
+                "hours_from_tasks_this_week": hours_needed_this_week(tasks_fm, analysis),
+                "critical_task_ids": analysis.critical_task_ids,
+                "milestone_buffers_days": {
+                    mid: None if ms.buffer_days is None else round(ms.buffer_days, 1)
+                    for mid, ms in analysis.milestones.items()
+                },
+                "schedule_warnings": analysis.warnings,
+                "pending_change_count": len(pending_after.changes),
             }
         )
         status_body = f"# Status — {proj_cfg.display_name}\n\n{status_fm.summary}\n"
+        status_body += render_schedule_section(analysis, pending_lines, applied_lines, change_notes)
         if escalate_tasks:
             status_body += "\n## Escalated to Weekly Plan (3+ Deferrals)\n" + "\n".join(
                 f"- `{t.id}`: {t.title}" for t in escalate_tasks
             ) + "\n"
         atomic_write_text(status_path, dump_frontmatter(status_fm.model_dump(mode="json"), status_body))
         modified_md_paths.append(status_path)
+        append_change_log(
+            change_log_path,
+            current_now,
+            [f"Applied: {a}" for a in applied_lines]
+            + [f"Queued for approval: {describe_change(c)}" for c in queued]
+            + [f"Note: {n}" for n in change_notes],
+        )
 
         # Re-validate from disk
         load_validated_frontmatter(tasks_path, TasksFrontmatter)
@@ -305,6 +437,9 @@ def run_project_partner(
         nudge_blocked_reason=nudge_blocked_reason,
         artifact_path=str(written_artifact_path) if written_artifact_path else None,
         escalated_tasks=[t.id for t in escalate_tasks],
+        applied_changes=applied_lines,
+        queued_changes=[describe_change(c) for c in queued],
+        schedule_warnings=analysis.warnings,
     )
 
 

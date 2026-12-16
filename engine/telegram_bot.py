@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
+from engine.owner_actions import decide_change, defer_task, list_pending_changes, mark_task_done
 from engine.scheduler import apply_schedule_guards, parse_pace_days
 from engine.schemas import (
     PendingConfirmation,
@@ -100,9 +101,23 @@ def parse_telegram_command(text: str) -> ParsedCommand:
         msg = parts[1].strip() if len(parts) > 1 else "User requested check-in."
         return ParsedCommand(kind="wake", target=slug, arg=msg, raw=text)
 
-    m_done = re.match(r"^done\s+([A-Za-z0-9_-]+)$", cleaned, flags=re.IGNORECASE)
+    m_done = re.match(r"^done\s+([A-Za-z0-9_-]+)(?:\s+(\d+(?:[.,]\d+)?)\s*h?)?$", cleaned, flags=re.IGNORECASE)
     if m_done:
-        return ParsedCommand(kind="done", target=m_done.group(1), raw=text)
+        hours = m_done.group(2).replace(",", ".") if m_done.group(2) else None
+        return ParsedCommand(kind="done", target=m_done.group(1), arg=hours, raw=text)
+
+    m_later = re.match(r"^later\s+([A-Za-z0-9_-]+)(?:\s+(\d+(?:[.,]\d+)?)d)?(?:\s+(.+))?$", cleaned, flags=re.IGNORECASE)
+    if m_later:
+        days = m_later.group(2).replace(",", ".") if m_later.group(2) else "1"
+        reason = (m_later.group(3) or "").strip()
+        return ParsedCommand(kind="later", target=m_later.group(1), arg=f"{days}|{reason}", raw=text)
+
+    m_decide = re.match(r"^(approve|reject)\s+(C[0-9A-Fa-f]{4})$", cleaned, flags=re.IGNORECASE)
+    if m_decide:
+        return ParsedCommand(kind=m_decide.group(1).lower(), target=m_decide.group(2).upper(), raw=text)
+
+    if re.match(r"^(changes|pending)$", cleaned, flags=re.IGNORECASE):
+        return ParsedCommand(kind="changes", raw=text)
 
     m_snooze = re.match(r"^snooze\s+([A-Za-z0-9_-]+)\s+(\S+)$", cleaned, flags=re.IGNORECASE)
     if m_snooze:
@@ -126,21 +141,6 @@ def parse_telegram_command(text: str) -> ParsedCommand:
         return ParsedCommand(kind="confirm", target=m_confirm.group(1).upper(), raw=text)
 
     return ParsedCommand(kind="unknown", raw=text)
-
-
-def _mark_task_done(data_dir: Path, task_id: str) -> Optional[str]:
-    for proj in list_project_configs(data_dir):
-        tasks_path = data_dir / "projects" / proj.slug / "TASKS.md"
-        if not tasks_path.exists():
-            continue
-        fm, _ = load_validated_frontmatter(tasks_path, TasksFrontmatter)
-        for task in fm.tasks:
-            if task.id.lower() == task_id.lower():
-                task.status = "done"
-                atomic_write_text(tasks_path, render_tasks_markdown(fm))
-                git_commit_all(data_dir, f"Telegram: mark {task.id} done")
-                return proj.slug
-    return None
 
 
 def poll_and_apply_commands(
@@ -181,11 +181,27 @@ def poll_and_apply_commands(
         cmd = parse_telegram_command(text)
 
         if cmd.kind == "done" and cmd.target:
-            found_slug = _mark_task_done(data_dir, cmd.target)
+            _slug, msg_text = mark_task_done(
+                data_dir, cmd.target, now, actual_hours=float(cmd.arg) if cmd.arg else None
+            )
+            acks.append(msg_text)
+
+        elif cmd.kind == "later" and cmd.target and cmd.arg:
+            days_raw, reason = cmd.arg.split("|", 1)
             acks.append(
-                f"Marked {cmd.target} done in {found_slug}."
-                if found_slug
-                else f"Task {cmd.target} not found."
+                defer_task(data_dir, cfg, state, cmd.target, now, days=float(days_raw), reason=reason or None)
+            )
+
+        elif cmd.kind in ("approve", "reject") and cmd.target:
+            acks.append(decide_change(data_dir, cmd.target, approve=cmd.kind == "approve", now=now))
+
+        elif cmd.kind == "changes":
+            pending_lines = list_pending_changes(data_dir)
+            acks.append(
+                "Waiting for approval:\n" + "\n".join(pending_lines)
+                + "\nReply `approve <ID>` or `reject <ID>`."
+                if pending_lines
+                else "No changes waiting for approval."
             )
 
         elif cmd.kind == "snooze" and cmd.target and cmd.arg:

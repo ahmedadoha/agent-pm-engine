@@ -34,22 +34,32 @@ def parse_pace_days(pace: str) -> int:
     return days
 
 
+def parse_deadline(raw: str, tzinfo) -> datetime:
+    """Parse a due date; date-only values default to 18:00 local time."""
+    raw = raw.strip()
+    if len(raw) == 10:
+        return datetime.fromisoformat(f"{raw}T18:00:00").replace(tzinfo=tzinfo)
+    dt = parse_iso_datetime(raw)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=tzinfo)
+    return dt
+
+
 def compute_earliest_hard_deadline(tasks_fm: TasksFrontmatter, tzinfo) -> Optional[datetime]:
+    """Earliest hard deadline among open tasks, including hard milestones that still have open tasks."""
     deadlines: list[datetime] = []
+    open_milestones: set[str] = set()
     for task in tasks_fm.tasks:
         if task.status in ("done", "kill_requested"):
             continue
+        if task.milestone:
+            open_milestones.add(task.milestone)
         if not task.hard_deadline or not task.due_date:
             continue
-        raw = task.due_date.strip()
-        if len(raw) == 10:
-            # Date-only deadlines default to 18:00 local time
-            dt = datetime.fromisoformat(f"{raw}T18:00:00").replace(tzinfo=tzinfo)
-        else:
-            dt = parse_iso_datetime(raw)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=tzinfo)
-        deadlines.append(dt)
+        deadlines.append(parse_deadline(task.due_date, tzinfo))
+    for ms in tasks_fm.milestones:
+        if ms.hard_deadline and ms.due_date and ms.id in open_milestones:
+            deadlines.append(parse_deadline(ms.due_date, tzinfo))
     return min(deadlines) if deadlines else None
 
 

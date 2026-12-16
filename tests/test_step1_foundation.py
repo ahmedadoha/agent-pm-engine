@@ -1,0 +1,305 @@
+"""Step 1 tests: schedule math, change control, deterministic deferrals, owner actions."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from engine.change_control import (
+    apply_operations,
+    apply_pending_change,
+    count_unanswered_reminders,
+    load_pending,
+    operations_from_payload,
+)
+from engine.control_room import add_project, init_control_room
+from engine.critical_path import analyze_schedule, describe_delay_impact
+from engine.llm_router import LLMRouter
+from engine.owner_actions import decide_change, defer_task, mark_task_done
+from engine.runner import run_project_partner
+from engine.schemas import (
+    Milestone,
+    StatusFrontmatter,
+    TaskItem,
+    TasksFrontmatter,
+    load_validated_frontmatter,
+    render_tasks_markdown,
+)
+from engine.state_store import git_commit_all, load_config, load_state
+from engine.telegram_bot import parse_telegram_command
+
+TZ = ZoneInfo("Europe/Berlin")
+NOW = datetime(2026, 12, 14, 9, 0, tzinfo=TZ)  # Monday 09:00
+
+
+def day(n: int) -> str:
+    return (NOW + timedelta(days=n)).date().isoformat()
+
+
+def chain_fm() -> TasksFrontmatter:
+    # A -> B -> C feed milestone M1; D is independent with no deadline.
+    return TasksFrontmatter(
+        project="demo",
+        milestones=[Milestone(id="M1", title="Launch", due_date=day(3), hard_deadline=True)],
+        tasks=[
+            TaskItem(id="A", title="Script", est_hours=4, milestone="M1"),
+            TaskItem(id="B", title="Record", est_hours=4, depends_on=["A"], milestone="M1"),
+            TaskItem(id="C", title="Edit", est_hours=4, depends_on=["B"], milestone="M1"),
+            TaskItem(id="D", title="Brainstorm", est_hours=2, priority="p3"),
+        ],
+    )
+
+
+class ScheduleMathTests(unittest.TestCase):
+    def test_slack_critical_and_milestone_buffer(self) -> None:
+        a = analyze_schedule(chain_fm(), NOW, daily_capacity_hours=4)
+        # Deadline is day 3 at 18:00 (= 3.375 days from 09:00). Chain needs 3 days.
+        self.assertEqual(a.order[:3], ["A", "B", "C"])
+        self.assertAlmostEqual(a.timings["C"].planned_finish_days, 3.0)
+        self.assertAlmostEqual(a.timings["C"].slack_days, 0.375, places=3)
+        self.assertTrue(all(a.timings[t].critical for t in "ABC"))
+        self.assertIsNone(a.timings["D"].slack_days)
+        self.assertFalse(a.timings["D"].critical)
+        self.assertEqual(a.milestones["M1"].chain, ["A", "B", "C"])
+        self.assertTrue(any("Milestone M1 has only" in w for w in a.warnings))
+
+    def test_slack_when_plenty_of_time(self) -> None:
+        fm = chain_fm()
+        fm.milestones[0].due_date = day(20)
+        a = analyze_schedule(fm, NOW, daily_capacity_hours=4)
+        self.assertGreater(a.timings["A"].slack_days, 15)
+        self.assertEqual(a.critical_task_ids, [])
+        self.assertEqual(a.warnings, [])
+
+    def test_projected_late_warning(self) -> None:
+        fm = chain_fm()
+        fm.milestones[0].due_date = day(1)
+        a = analyze_schedule(fm, NOW, daily_capacity_hours=4)
+        self.assertLess(a.timings["C"].slack_days, 0)
+        self.assertTrue(any("projected to be" in w for w in a.warnings))
+
+    def test_cycles_and_unknown_references(self) -> None:
+        fm = TasksFrontmatter(
+            project="demo",
+            tasks=[
+                TaskItem(id="X", title="x", depends_on=["Y"]),
+                TaskItem(id="Y", title="y", depends_on=["X"]),
+                TaskItem(id="Z", title="z", depends_on=["NOPE"], milestone="M9"),
+            ],
+        )
+        a = analyze_schedule(fm, NOW, daily_capacity_hours=2)
+        self.assertEqual(len(a.cycles), 1)
+        self.assertNotIn("X", a.timings)
+        self.assertIn("Z", a.timings)
+        joined = " ".join(a.warnings)
+        self.assertIn("Dependency loop", joined)
+        self.assertIn("unknown task NOPE", joined)
+        self.assertIn("unknown milestone M9", joined)
+
+    def test_done_tasks_do_not_block_and_agent_tasks_take_no_owner_time(self) -> None:
+        fm = chain_fm()
+        fm.tasks[0].status = "done"
+        fm.tasks[1].owner = "agent"
+        a = analyze_schedule(fm, NOW, daily_capacity_hours=4)
+        self.assertNotIn("A", a.timings)
+        self.assertAlmostEqual(a.timings["B"].planned_finish_days, 0.0)
+        self.assertAlmostEqual(a.timings["C"].planned_finish_days, 1.0)
+
+    def test_delay_impact_text(self) -> None:
+        fm = chain_fm()
+        a = analyze_schedule(fm, NOW, daily_capacity_hours=4)
+        text = describe_delay_impact(fm, a, "A", 2)
+        self.assertIn("misses a deadline", text)
+        self.assertIn("B, C", text.replace("C, B", "B, C"))
+        self.assertIn("Milestone M1: at risk", text)
+        self.assertIn("hits nothing", describe_delay_impact(fm, a, "D", 5))
+
+
+class ChangeControlTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fm = TasksFrontmatter(
+            project="demo",
+            tasks=[
+                TaskItem(id="T1", title="Soft task", due_date=day(5), est_hours=2),
+                TaskItem(id="T2", title="Hard task", due_date=day(7), hard_deadline=True),
+                TaskItem(id="T3", title="Agent task", owner="agent"),
+            ],
+        )
+
+    def run_ops(self, payload: dict):
+        ops, notes = operations_from_payload(payload, self.fm)
+        return apply_operations(self.fm, ops, NOW), notes
+
+    def test_legacy_full_list_never_drops_tasks(self) -> None:
+        payload = {"tasks": [{"id": "T1", "title": "Soft task", "due_date": day(5), "est_hours": 3}]}
+        result, notes = self.run_ops(payload)
+        self.assertEqual([t.id for t in result.tasks.tasks], ["T1", "T2", "T3"])
+        self.assertEqual(result.tasks.tasks[0].est_hours, 3)
+        self.assertTrue(any("left out T2" in n for n in notes))
+        self.assertEqual(result.queued, [])
+
+    def test_risk_levels(self) -> None:
+        payload = {
+            "task_changes": [
+                {"op": "update_task", "task_id": "T1", "fields": {"est_hours": 5, "due_date": day(9)}},
+                {"op": "update_task", "task_id": "T2", "fields": {"hard_deadline": False}},
+                {"op": "update_task", "task_id": "T3", "fields": {"title": "Renamed agent task"}},
+                {"op": "add_task", "task": {"id": "T4", "title": "Starter step", "est_hours": 0.25}},
+                {"op": "add_task", "task": {"id": "T5", "title": "New hard thing", "hard_deadline": True}},
+                {"op": "remove_task", "task_id": "T3", "reason": "duplicate"},
+                {"op": "mark_done", "task_id": "T1"},
+            ]
+        }
+        result, _ = self.run_ops(payload)
+        by_id = {t.id: t for t in result.tasks.tasks}
+        self.assertEqual(by_id["T1"].est_hours, 5)  # low: applied
+        self.assertEqual(by_id["T1"].due_date, day(5))  # high: not applied yet
+        self.assertTrue(by_id["T2"].hard_deadline)  # owner: not applied
+        self.assertEqual(by_id["T3"].title, "Renamed agent task")
+        self.assertIn("T4", by_id)
+        self.assertNotIn("T5", by_id)
+        levels = sorted((c.op, c.task_id, c.level) for c in result.queued)
+        self.assertEqual(
+            levels,
+            [
+                ("add_task", "T5", "owner"),
+                ("mark_done", "T1", "high"),
+                ("remove_task", "T3", "high"),
+                ("update_task", "T1", "high"),
+                ("update_task", "T2", "owner"),
+            ],
+        )
+
+    def test_engine_owned_fields_are_ignored(self) -> None:
+        self.fm.tasks[0].defer_count = 2
+        payload = {"task_changes": [{"op": "update_task", "task_id": "T1", "fields": {"defer_count": 0, "last_nudged": None}}]}
+        result, _ = self.run_ops(payload)
+        self.assertEqual(result.tasks.tasks[0].defer_count, 2)
+        self.assertEqual(result.applied, [])
+
+    def test_approved_change_refuses_when_stale(self) -> None:
+        payload = {"task_changes": [{"op": "update_task", "task_id": "T1", "fields": {"due_date": day(9)}}]}
+        result, _ = self.run_ops(payload)
+        change = result.queued[0]
+        fresh = TasksFrontmatter.model_validate(result.tasks.model_dump(mode="json"))
+        ok, _ = apply_pending_change(fresh, change)
+        self.assertTrue(ok)
+        self.assertEqual(fresh.tasks[0].due_date, day(9))
+        stale = TasksFrontmatter.model_validate(result.tasks.model_dump(mode="json"))
+        stale.tasks[0].due_date = day(6)
+        ok, msg = apply_pending_change(stale, change)
+        self.assertFalse(ok)
+        self.assertIn("changed since", msg)
+
+    def test_unanswered_reminder_counts_once(self) -> None:
+        self.fm.tasks[0].last_nudged = NOW.isoformat()
+        self.assertEqual(count_unanswered_reminders(self.fm), ["T1"])
+        self.assertEqual(count_unanswered_reminders(self.fm), [])
+        self.assertEqual(self.fm.tasks[0].defer_count, 1)
+        self.fm.tasks[0].last_nudged = (NOW + timedelta(days=1)).isoformat()
+        self.assertEqual(count_unanswered_reminders(self.fm), ["T1"])
+        self.assertEqual(self.fm.tasks[0].defer_count, 2)
+
+
+class TelegramParsingTests(unittest.TestCase):
+    def test_new_commands(self) -> None:
+        c = parse_telegram_command("done T-01 2,5h")
+        self.assertEqual((c.kind, c.target, c.arg), ("done", "T-01", "2.5"))
+        self.assertIsNone(parse_telegram_command("done T-01").arg)
+        c = parse_telegram_command("later T-01 3d waiting for music")
+        self.assertEqual((c.kind, c.arg), ("later", "3|waiting for music"))
+        self.assertEqual(parse_telegram_command("later T-01").arg, "1|")
+        self.assertEqual(parse_telegram_command("approve c3f2a").target, "C3F2A")
+        self.assertEqual(parse_telegram_command("reject C3F2A").kind, "reject")
+        self.assertEqual(parse_telegram_command("changes").kind, "changes")
+
+
+class RunnerIntegrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.data_dir = root / "PM_Data"
+        ext = root / "Demo"
+        ext.mkdir()
+        (ext / "README.md").write_text("# Demo\n", encoding="utf-8")
+        init_control_room(self.data_dir)
+        add_project(self.data_dir, "demo", str(ext), pace="1d")
+        self.tasks_path = self.data_dir / "projects" / "demo" / "TASKS.md"
+        fm = chain_fm()
+        fm.tasks[0].last_nudged = NOW.isoformat()  # A was reminded last time
+        self.tasks_path.write_text(render_tasks_markdown(fm), encoding="utf-8")
+        git_commit_all(self.data_dir, "Seed")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_partner_run_applies_low_queues_high_and_reports_schedule(self) -> None:
+        def handler(_cfg, _sys, user_prompt) -> str:
+            ctx = json.loads(user_prompt)
+            assert "schedule_analysis" in ctx
+            return json.dumps(
+                {
+                    "task_changes": [
+                        {"op": "update_task", "task_id": "B", "fields": {"est_hours": 6}, "reason": "bigger"},
+                        {"op": "update_task", "task_id": "C", "fields": {"depends_on": []}, "reason": "can start now"},
+                        {"op": "remove_task", "task_id": "D", "reason": "not needed"},
+                    ],
+                    "status_update": {"summary": "On track.", "hours_requested_this_week": 4},
+                    "proposed_next_check_days": 1,
+                }
+            )
+
+        res = run_project_partner(self.data_dir, "demo", router=LLMRouter(mock_handler=handler), now=NOW)
+        self.assertEqual(res.status, "ok")
+        fm, _ = load_validated_frontmatter(self.tasks_path, TasksFrontmatter)
+        by_id = {t.id: t for t in fm.tasks}
+        self.assertEqual(by_id["A"].defer_count, 1)  # counted by code
+        self.assertEqual(by_id["B"].est_hours, 6)
+        self.assertEqual(by_id["C"].depends_on, ["B"])  # waiting for approval
+        self.assertIn("D", by_id)
+        pending = load_pending(self.data_dir, "demo")
+        self.assertEqual(len(pending.changes), 2)
+        status, body = load_validated_frontmatter(
+            self.data_dir / "projects" / "demo" / "STATUS.md", StatusFrontmatter
+        )
+        self.assertEqual(status.pending_change_count, 2)
+        self.assertIn("A", status.critical_task_ids)
+        self.assertIn("M1", status.milestone_buffers_days)
+        self.assertGreater(status.hours_from_tasks_this_week, 0)
+        self.assertIn("Waiting for approval", body)
+        log = (self.data_dir / "projects" / "demo" / "CHANGE_LOG.md").read_text(encoding="utf-8")
+        self.assertIn("Deferral counted", log)
+        self.assertIn("Queued for approval", log)
+
+        # Owner approves one change and rejects the other
+        change_c = next(c for c in pending.changes if c.task_id == "C")
+        change_d = next(c for c in pending.changes if c.task_id == "D")
+        self.assertIn("Approved", decide_change(self.data_dir, change_c.id, True, NOW))
+        self.assertIn("Rejected", decide_change(self.data_dir, change_d.id.lower(), False, NOW))
+        fm, _ = load_validated_frontmatter(self.tasks_path, TasksFrontmatter)
+        by_id = {t.id: t for t in fm.tasks}
+        self.assertEqual(by_id["C"].depends_on, [])
+        self.assertIn("D", by_id)
+        self.assertEqual(load_pending(self.data_dir, "demo").changes, [])
+
+    def test_owner_done_and_later(self) -> None:
+        cfg = load_config(self.data_dir)
+        state = load_state(self.data_dir, cfg.quiet_hours.timezone)
+        msg = defer_task(self.data_dir, cfg, state, "A", NOW, days=2, reason="waiting for music")
+        self.assertIn("deferral #1", msg)
+        self.assertIn("Tasks that move with it", msg)
+        slug, msg = mark_task_done(self.data_dir, "a", NOW, actual_hours=3)
+        self.assertEqual(slug, "demo")
+        fm, _ = load_validated_frontmatter(self.tasks_path, TasksFrontmatter)
+        task_a = next(t for t in fm.tasks if t.id == "A")
+        self.assertEqual(task_a.status, "done")
+        self.assertEqual(task_a.actual_hours, 3)
+        self.assertEqual(task_a.defer_reasons, ["waiting for music"])
+
+
+if __name__ == "__main__":
+    unittest.main()
