@@ -95,7 +95,7 @@ Watches for triggers:
 | A task with slack slips | Reschedule quietly, log it |
 | A milestone's buffer drops below 3 days (configurable) | Early warning to the owner |
 | Dependency loop or impossible schedule | Ask the Project Manager AI to propose a fix |
-| A reminded task is still not done at the next check-in | `defer_count + 1` (code, not AI) |
+| Owner replies `later <task>` | `defer_count + 1` (code, not AI); ignored reminders stay neutral |
 
 ### 3.4 Reminders and decision cards
 
@@ -194,7 +194,7 @@ get calibrated to the owner's real pace, so the slack calculations get more accu
 
 ## 5. Open questions
 
-- If the owner ignores a reminder completely (no reply), does that count as a deferral?
+- ~~If the owner ignores a reminder completely (no reply), does that count as a deferral?~~ **Decided 2026-12-16: no, it stays neutral.** Deferrals are counted only when the owner says `later`; slipping dates still show up through slack and milestone warnings. (Setting: `count_unanswered_reminders_as_deferrals`, default `false`.)
 - Default threshold for the milestone early warning (3 days proposed).
 - What time of day the daily approval digest is sent (must respect quiet hours).
 

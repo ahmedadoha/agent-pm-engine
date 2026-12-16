@@ -30,6 +30,11 @@ class ScheduleBoundsConfig(BaseModel):
     auto_approve_max_days: int = 14
     max_snooze_ceiling_days: int = 30
     deadline_buffer_hours: int = 48
+    # Owner decision (2026-12-16): unanswered reminders stay neutral; deferrals are counted only
+    # when the owner says "later". Set true to also count reminded tasks still open at the next check-in.
+    count_unanswered_reminders_as_deferrals: bool = False
+    # Warn when a milestone's remaining buffer drops below this many days.
+    milestone_warning_buffer_days: float = 3.0
 
 
 class ModelRoleConfig(BaseModel):
@@ -138,6 +143,23 @@ class PlanFrontmatter(BaseModel):
     key_assumptions: list[KeyAssumption] = Field(default_factory=list)
 
 
+ACTIVE_TASK_STATUSES = ("todo", "in_progress", "blocked", "snoozed")
+
+# Fields only engine code may write. Values the AI sends for these are ignored.
+ENGINE_OWNED_TASK_FIELDS = frozenset(
+    {
+        "defer_count",
+        "defer_reasons",
+        "defer_counted_for",
+        "last_nudged",
+        "artifact_file",
+        "actual_hours",
+        "completed_at",
+        "deferred_until",
+    }
+)
+
+
 class TaskItem(BaseModel):
     id: str
     title: str
@@ -147,15 +169,66 @@ class TaskItem(BaseModel):
     due_date: Optional[str] = None
     hard_deadline: bool = False
     est_minutes: int = 30
+    # Planning fields (scheduling & governance design)
+    est_hours: Optional[float] = None
+    depends_on: list[str] = Field(default_factory=list)
+    milestone: Optional[str] = None
+    notes: str = ""
+    completion_criteria: str = ""
+    # Engine-owned fields (see ENGINE_OWNED_TASK_FIELDS)
     defer_count: int = 0
+    defer_reasons: list[str] = Field(default_factory=list)
+    defer_counted_for: Optional[str] = None
     last_nudged: Optional[str] = None
     artifact_file: Optional[str] = None
-    completion_criteria: str = ""
+    actual_hours: Optional[float] = None
+    completed_at: Optional[str] = None
+    deferred_until: Optional[str] = None  # set by "later <task> <N>d"; no reminders before this
+
+    @property
+    def effective_hours(self) -> float:
+        """Estimate in hours: est_hours if set, otherwise est_minutes."""
+        if self.est_hours is not None:
+            return max(0.0, float(self.est_hours))
+        return max(0.0, self.est_minutes / 60.0)
+
+    @property
+    def is_active(self) -> bool:
+        return self.status in ACTIVE_TASK_STATUSES
+
+
+class Milestone(BaseModel):
+    id: str
+    title: str
+    due_date: Optional[str] = None
+    hard_deadline: bool = False
 
 
 class TasksFrontmatter(BaseModel):
     project: str
+    milestones: list[Milestone] = Field(default_factory=list)
     tasks: list[TaskItem] = Field(default_factory=list)
+
+
+class PendingChange(BaseModel):
+    """A task-list change the AI proposed that needs approval before it is applied."""
+
+    id: str
+    project: str
+    op: Literal["add_task", "update_task", "remove_task", "mark_done"]
+    task_id: str
+    changes: dict[str, Any] = Field(default_factory=dict)  # field -> proposed value
+    previous: dict[str, Any] = Field(default_factory=dict)  # field -> value before
+    level: Literal["high", "owner"]
+    reason: str = ""
+    created_at: str
+    proposed_by: str = "project_partner"
+
+
+class PendingChangesFile(BaseModel):
+    project: str
+    next_number: int = 1
+    changes: list[PendingChange] = Field(default_factory=list)
 
 
 class StatusFrontmatter(BaseModel):
@@ -168,6 +241,12 @@ class StatusFrontmatter(BaseModel):
     proposed_snooze_until: Optional[str] = None
     recommend_pause_or_kill: Optional[Literal["pause", "kill"]] = None
     top_blocker: Optional[str] = None
+    # Calculated by engine code from TASKS.md (not by the AI)
+    hours_from_tasks_this_week: float = 0.0
+    critical_task_ids: list[str] = Field(default_factory=list)
+    milestone_buffers_days: dict[str, Optional[float]] = Field(default_factory=dict)
+    schedule_warnings: list[str] = Field(default_factory=list)
+    pending_change_count: int = 0
 
 
 def atomic_write_text(path: Path, content: str) -> None:
@@ -222,22 +301,39 @@ def dump_frontmatter(frontmatter: dict[str, Any], body: str) -> str:
 
 def render_tasks_markdown(fm: TasksFrontmatter, notes_section: str = "") -> str:
     """Render TASKS.md deterministically from validated TasksFrontmatter."""
-    lines = [
-        f"# Tasks — {fm.project}",
-        "",
-        "| ID | Status | Priority | Owner | Due | Hard? | Est | Defers | Title | Artifact |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
-    ]
+    lines = [f"# Tasks — {fm.project}", ""]
+    if fm.milestones:
+        lines.extend(
+            [
+                "## Milestones",
+                "",
+                "| ID | Due | Hard? | Title |",
+                "| :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for m in fm.milestones:
+            lines.append(
+                f"| {m.id} | {m.due_date or '-'} | {'YES' if m.hard_deadline else 'no'} | {m.title.replace('|', chr(92) + '|')} |"
+            )
+        lines.extend(["", "## Tasks", ""])
+    lines.extend(
+        [
+            "| ID | Status | Priority | Owner | Due | Hard? | Est | Depends on | Milestone | Defers | Title | Artifact |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        ]
+    )
     if not fm.tasks:
-        lines.append("| _none_ | - | - | - | - | - | - | - | No tasks yet | - |")
+        lines.append("| _none_ | - | - | - | - | - | - | - | - | - | No tasks yet | - |")
     else:
         for t in fm.tasks:
             due = t.due_date or "-"
             hard = "YES" if t.hard_deadline else "no"
             art = t.artifact_file or "-"
             title = t.title.replace("|", "\\|")
+            est = f"{t.est_hours:g}h" if t.est_hours is not None else f"{t.est_minutes}m"
+            deps = ", ".join(t.depends_on) if t.depends_on else "-"
             lines.append(
-                f"| {t.id} | {t.status} | {t.priority} | {t.owner} | {due} | {hard} | {t.est_minutes}m | {t.defer_count} | {title} | {art} |"
+                f"| {t.id} | {t.status} | {t.priority} | {t.owner} | {due} | {hard} | {est} | {deps} | {t.milestone or '-'} | {t.defer_count} | {title} | {art} |"
             )
     if notes_section.strip():
         lines.extend(["", notes_section.strip()])

@@ -36,6 +36,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--strategic", action="store_true", help="Use weekly strategic challenger prompt/model")
 
     sub.add_parser("portfolio-review", help="Run Portfolio Manager across all projects")
+    sub.add_parser("changes", help="List task changes waiting for your approval")
+    p_approve = sub.add_parser("approve", help="Approve a waiting task change")
+    p_approve.add_argument("change_id", help="Change ID, e.g. C3F2A1")
+    p_reject = sub.add_parser("reject", help="Reject a waiting task change")
+    p_reject.add_argument("change_id", help="Change ID, e.g. C3F2A1")
     sub.add_parser("tick", help="Run hourly zero-token check (wakes only due projects)")
     sub.add_parser("doctor", help="Verify dependencies, Git health, LLM adapters, paths, and Telegram")
 
@@ -83,6 +88,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[{res.slug}] status={res.status} next_check={res.next_check}")
         if res.artifact_path:
             print(f"Prepared draft: {res.artifact_path}")
+        for line in res.applied_changes:
+            print(f"Applied: {line}")
+        for line in res.queued_changes:
+            print(f"Waiting for approval: {line}")
+        for line in res.schedule_warnings:
+            print(f"Schedule warning: {line}")
         if res.nudge_blocked_reason:
             print(f"Gate notice: {res.nudge_blocked_reason}")
         elif res.nudge_text:
@@ -93,6 +104,24 @@ def main(argv: list[str] | None = None) -> int:
         with RunLock(data_dir):
             weekly_path = run_portfolio_review(data_dir)
         print(f"Updated {weekly_path}")
+        return 0
+
+    if args.command in ("changes", "approve", "reject"):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        from engine.owner_actions import decide_change, list_pending_changes
+        from engine.state_store import git_commit_all, load_config
+
+        if args.command == "changes":
+            lines = list_pending_changes(data_dir)
+            print("\n".join(lines) if lines else "No changes waiting for approval.")
+            return 0
+        now = datetime.now(ZoneInfo(load_config(data_dir).quiet_hours.timezone))
+        with RunLock(data_dir):
+            msg = decide_change(data_dir, args.change_id, approve=args.command == "approve", now=now)
+            git_commit_all(data_dir, f"Owner {args.command}: {args.change_id}")
+        print(msg)
         return 0
 
     if args.command == "tick":
