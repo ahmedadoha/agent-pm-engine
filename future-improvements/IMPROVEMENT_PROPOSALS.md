@@ -1,6 +1,6 @@
 # Agent PM Engine — Improvement Proposals
 
-**Status:** Proposals only — nothing here is implemented yet.
+**Status:** All proposals reviewed with the owner on 2026-12-16. The approved versions (several changed during the review) are in [`APPROVED_DECISIONS.md`](APPROVED_DECISIONS.md) and [`DESIGN_scheduling_and_governance.md`](DESIGN_scheduling_and_governance.md), which take precedence over this file. Nothing is implemented yet.
 **Based on:** review of commit `7cf4d85` (code read, not run end-to-end).
 **Date:** 2026-12-15
 
