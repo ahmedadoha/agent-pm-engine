@@ -101,9 +101,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "portfolio-review":
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        from engine.state_store import load_config, load_state
+        from engine.telegram_bot import TelegramClient
+        from engine.telegram_ui import send_weekly_plan
+
         with RunLock(data_dir):
             weekly_path = run_portfolio_review(data_dir)
-        print(f"Updated {weekly_path}")
+            cfg = load_config(data_dir)
+            state = load_state(data_dir, cfg.quiet_hours.timezone)
+            sent = send_weekly_plan(
+                data_dir, state, cfg, weekly_path, datetime.now(ZoneInfo(cfg.quiet_hours.timezone)), TelegramClient()
+            )
+        print(f"Updated {weekly_path}" + (" and sent it to Telegram" if sent else " (queued for Telegram)"))
         return 0
 
     if args.command in ("changes", "approve", "reject"):

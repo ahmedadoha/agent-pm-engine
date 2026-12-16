@@ -38,7 +38,7 @@ class ScheduleBoundsConfig(BaseModel):
 
 
 class ModelRoleConfig(BaseModel):
-    provider: Literal["gemini", "openai_compat", "claude_cli", "anthropic", "mock"]
+    provider: Literal["gemini", "openai_compat", "claude_cli", "codex_cli", "anthropic", "mock"]
     model: str
     base_url: Optional[str] = None
     api_key_env: Optional[str] = None
@@ -50,6 +50,20 @@ class ModelsConfig(BaseModel):
     )
     weekly_strategic: ModelRoleConfig = Field(
         default_factory=lambda: ModelRoleConfig(provider="claude_cli", model="sonnet")
+    )
+    # Small, fast calls (understanding plain-language Telegram messages). Tried in order; the next
+    # one is used if a provider fails or hits its limit. Defaults are free tiers / subscriptions.
+    quick_chain: list[ModelRoleConfig] = Field(
+        default_factory=lambda: [
+            ModelRoleConfig(provider="gemini", model="gemini-2.5-flash", api_key_env="GEMINI_API_KEY"),
+            ModelRoleConfig(
+                provider="openai_compat",
+                model="openai/gpt-oss-120b",
+                base_url="https://api.groq.com/openai/v1",
+                api_key_env="GROQ_API_KEY",
+            ),
+            ModelRoleConfig(provider="codex_cli", model=""),
+        ]
     )
     monthly_budget_usd_cap: float = 15.0
 
@@ -87,6 +101,27 @@ class QueuedNotification(BaseModel):
     project: str
     text: str
     created_at: str
+    buttons: list[list[dict[str, str]]] = Field(default_factory=list)  # Telegram inline keyboard rows
+    document: Optional[str] = None  # file to attach when sent
+
+
+class PendingIntent(BaseModel):
+    """A plain-language message the bot understood, waiting for the owner's 'Yes'."""
+
+    command: str
+    original: str
+    created_at: str
+    expires_at: str
+
+
+class AwaitingInput(BaseModel):
+    """The next free-text message from the owner answers this (plan change, decision reason, …)."""
+
+    kind: str
+    slug: Optional[str] = None
+    task_id: Optional[str] = None
+    data: dict[str, Any] = Field(default_factory=dict)
+    expires_at: str
 
 
 class ProjectScheduleState(BaseModel):
@@ -111,6 +146,10 @@ class PortfolioState(BaseModel):
     pending_confirmations: dict[str, PendingConfirmation] = Field(default_factory=dict)
     queued_notifications: list[QueuedNotification] = Field(default_factory=list)
     projects: dict[str, ProjectScheduleState] = Field(default_factory=dict)
+    pending_intents: dict[str, PendingIntent] = Field(default_factory=dict)
+    awaiting_input: Optional[AwaitingInput] = None
+    last_digest_date: Optional[str] = None
+    last_weekly_summary: str = ""
 
 
 class ProjectConfig(BaseModel):
@@ -120,6 +159,7 @@ class ProjectConfig(BaseModel):
     write_scope: Optional[str] = None
     model_override: Optional[ModelRoleConfig] = None
     enabled: bool = True
+    send_drafts_to_phone: bool = True  # false = keep prepared drafts on the PC only
 
     @field_validator("slug")
     @classmethod
@@ -158,6 +198,7 @@ ENGINE_OWNED_TASK_FIELDS = frozenset(
         "deferred_until",
         "reason_source",
         "work_type_source",
+        "card_sent_for",
     }
 )
 
@@ -203,6 +244,7 @@ class TaskItem(BaseModel):
     deferred_until: Optional[str] = None  # set by "later <task> <N>d"; no reminders before this
     reason_source: Optional[Literal["ai", "owner"]] = None  # who set delay_reason / blocker
     work_type_source: Optional[Literal["ai", "owner"]] = None
+    card_sent_for: Optional[str] = None  # which slip a decision card was already sent for
 
     @property
     def effective_hours(self) -> float:

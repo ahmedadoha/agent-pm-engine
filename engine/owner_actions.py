@@ -265,3 +265,66 @@ def set_task_label(
     refresh_deadline_guard(data_dir, slug, now, cfg, state)
     _log(data_dir, slug, now, f"Owner set labels on {task.id}: {', '.join(done)}")
     return f"{task.id}: " + ", ".join(done) + "."
+
+
+def status_summary(data_dir: Path, cfg: PortfolioConfig, state: PortfolioState) -> str:
+    """Short status of all projects for Telegram."""
+    from engine.change_control import load_pending
+
+    lines = ["Status:"]
+    for proj in list_project_configs(data_dir):
+        st = state.projects.get(proj.slug)
+        tasks_path = data_dir / "projects" / proj.slug / "TASKS.md"
+        open_count = 0
+        if tasks_path.exists():
+            fm, _ = load_validated_frontmatter(tasks_path, TasksFrontmatter)
+            open_count = sum(1 for t in fm.tasks if t.is_active)
+        status_path = data_dir / "projects" / proj.slug / "STATUS.md"
+        critical = ""
+        if status_path.exists():
+            from engine.schemas import StatusFrontmatter
+
+            try:
+                sfm, _ = load_validated_frontmatter(status_path, StatusFrontmatter)
+                if sfm.critical_task_ids:
+                    critical = f", critical: {', '.join(sfm.critical_task_ids[:3])}"
+            except Exception:
+                pass
+        pending = len(load_pending(data_dir, proj.slug).changes)
+        tier = st.priority_tier if st else "-"
+        nxt = st.next_check[5:16].replace("T", " ") if st and st.next_check else "-"
+        lines.append(
+            f"• {proj.slug} [{tier}] {open_count} open{critical}; next check {nxt}"
+            + (f"; {pending} waiting for approval" if pending else "")
+        )
+    if len(lines) == 1:
+        lines.append("No projects yet. Send 'new project' to start one.")
+    return "\n".join(lines)
+
+
+def add_owner_task(
+    data_dir: Path,
+    slug: str,
+    title: str,
+    now: datetime,
+    cfg: Optional[PortfolioConfig] = None,
+    state: Optional[PortfolioState] = None,
+) -> str:
+    """Owner adds a task from the phone (the owner's own change, so it's applied directly)."""
+    from engine.schemas import TaskItem
+
+    tasks_path = data_dir / "projects" / slug / "TASKS.md"
+    if not tasks_path.exists():
+        return f"Project '{slug}' not found."
+    fm, _ = load_validated_frontmatter(tasks_path, TasksFrontmatter)
+    prefix = slug[:3].upper()
+    existing = {t.id for t in fm.tasks}
+    n = len(fm.tasks) + 1
+    while f"{prefix}-{n:02d}" in existing:
+        n += 1
+    task_id = f"{prefix}-{n:02d}"
+    fm.tasks.append(TaskItem(id=task_id, title=title.strip()[:200], owner="human"))
+    atomic_write_text(tasks_path, render_tasks_markdown(fm))
+    _log(data_dir, slug, now, f"Owner added {task_id}: {title.strip()[:200]}")
+    return f"Added {task_id} to {slug}: {title.strip()[:200]}"
+

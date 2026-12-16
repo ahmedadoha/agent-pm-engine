@@ -20,7 +20,8 @@ from engine.change_control import (
     operations_from_payload,
     pending_path,
 )
-from engine.critical_path import ScheduleAnalysis, analyze_schedule
+from engine.critical_path import ScheduleAnalysis, analyze_schedule, describe_delay_impact
+from engine.extract import extract_json_object  # noqa: F401  (re-exported)
 from engine.llm_router import LLMRouter
 from engine.playbook import TEXT_ONLY_MODES, build_playbook, earliest_followup
 from engine.sandbox import (
@@ -67,6 +68,8 @@ class PartnerRunResult:
     applied_changes: list[str] = field(default_factory=list)
     queued_changes: list[str] = field(default_factory=list)
     schedule_warnings: list[str] = field(default_factory=list)
+    nudge_task_id: Optional[str] = None
+    decision_cards: list[dict] = field(default_factory=list)
 
 
 def project_daily_capacity_hours(cfg, state) -> float:
@@ -136,6 +139,45 @@ def _deferred_block_reason(
     return f"Owner deferred {task_id} until {task.deferred_until[:16]}; reminder held back."
 
 
+MAX_CARDS_PER_RUN = 2
+
+
+def build_decision_cards(tasks_fm: TasksFrontmatter, analysis: ScheduleAnalysis, now: datetime) -> list[dict]:
+    """Decision cards for critical tasks that slipped (once per slip). Marks each task as carded."""
+    cards: list[dict] = []
+    for task in tasks_fm.tasks:
+        timing = analysis.timings.get(task.id)
+        if timing is None or not timing.critical or not task.is_active:
+            continue
+        late = timing.slack_days is not None and timing.slack_days < 0
+        overdue = False
+        if task.due_date:
+            try:
+                overdue = parse_deadline(task.due_date, now.tzinfo) < now
+            except ValueError:
+                overdue = False
+        if not (task.defer_count >= 1 or late or overdue):
+            continue
+        signature = f"d{task.defer_count}|{task.due_date}|late={late}|over={overdue}"
+        if task.card_sent_for == signature:
+            continue
+        task.card_sent_for = signature
+        slack = "no slack left" if timing.slack_days is None else f"slack {timing.slack_days:.1f} days"
+        impact = describe_delay_impact(tasks_fm, analysis, task.id, 1)
+        cards.append(
+            {
+                "task_id": task.id,
+                "text": (
+                    f"⚠ Critical task slipping: {task.id} — {task.title} ({slack}).\n"
+                    f"If it slips one more day: {impact}\nWhat do you want to do?"
+                ),
+            }
+        )
+        if len(cards) >= MAX_CARDS_PER_RUN:
+            break
+    return cards
+
+
 def append_change_log(path: Path, now: datetime, lines: list[str]) -> None:
     if not lines:
         return
@@ -143,23 +185,6 @@ def append_change_log(path: Path, now: datetime, lines: list[str]) -> None:
     stamp = now.isoformat(timespec="minutes")
     entry = "".join(f"- {stamp} {line}\n" for line in lines)
     atomic_write_text(path, existing.rstrip("\n") + "\n" + entry)
-
-
-def extract_json_object(raw_text: str) -> dict[str, Any]:
-    """Extract a JSON object from raw model output (with or without ```json fences)."""
-    cleaned = raw_text.strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, flags=re.DOTALL)
-    if fence:
-        cleaned = fence.group(1)
-    else:
-        start = cleaned.find("{")
-        end = cleaned.rfind("}")
-        if start != -1 and end != -1 and end > start:
-            cleaned = cleaned[start : end + 1]
-    parsed = json.loads(cleaned)
-    if not isinstance(parsed, dict):
-        raise ValueError("Model output JSON must be an object.")
-    return parsed
 
 
 def run_project_partner(
@@ -440,6 +465,10 @@ def run_project_partner(
             else:
                 nudge_blocked_reason = f"Prepared-Work Gate blocked nudge: {art_msg}"
 
+    decision_cards = build_decision_cards(tasks_fm, analysis, current_now)
+    if decision_cards:
+        atomic_write_text(tasks_path, render_tasks_markdown(tasks_fm))
+
     save_state(data_dir, state)
     git_commit_all(data_dir, f"Partner run: {slug}")
 
@@ -454,6 +483,8 @@ def run_project_partner(
         applied_changes=applied_lines,
         queued_changes=[describe_change(c) for c in queued],
         schedule_warnings=analysis.warnings,
+        nudge_task_id=(payload.get("nudge_task_id") if nudge_text else None),
+        decision_cards=decision_cards,
     )
 
 
@@ -462,14 +493,20 @@ def run_portfolio_review(
     router: Optional[LLMRouter] = None,
     now: Optional[datetime] = None,
     free_hours_override: Optional[float] = None,
+    owner_instruction: Optional[str] = None,
+    state=None,
 ) -> Path:
-    """Run Portfolio Manager across all STATUS.md files to produce WEEKLY_PLAN.md and update tiers."""
+    """Run Portfolio Manager across all STATUS.md files to produce WEEKLY_PLAN.md and update tiers.
+
+    owner_instruction: the owner's request to change the plan ("Change something" in Telegram).
+    state: pass the caller's in-memory state when the caller saves it afterwards (Telegram polling).
+    """
     from engine.calendar_read import get_weekly_free_hours
 
     cfg = load_config(data_dir)
     tz = ZoneInfo(cfg.quiet_hours.timezone)
     current_now = now or datetime.now(tz)
-    state = load_state(data_dir, cfg.quiet_hours.timezone)
+    state = state if state is not None else load_state(data_dir, cfg.quiet_hours.timezone)
 
     available_hours = (
         free_hours_override
@@ -502,6 +539,10 @@ def run_portfolio_review(
             "owner": cfg.owner_name,
             "weekly_available_hours": available_hours,
             "projects": project_summaries,
+            "owner_instruction": owner_instruction,
+            "current_plan": (data_dir / "WEEKLY_PLAN.md").read_text(encoding="utf-8")[:4000]
+            if owner_instruction and (data_dir / "WEEKLY_PLAN.md").exists()
+            else None,
         },
         indent=2,
         ensure_ascii=False,
@@ -520,6 +561,7 @@ def run_portfolio_review(
     weekly_md = payload.get("weekly_plan_markdown") or "# Weekly Portfolio Plan\n\nNo plan generated.\n"
     weekly_path = data_dir / "WEEKLY_PLAN.md"
     atomic_write_text(weekly_path, str(weekly_md).rstrip() + "\n")
+    state.last_weekly_summary = str(payload.get("telegram_summary") or "")[:1500]
 
     tier_updates = payload.get("tier_updates") or {}
     for slug, upd in tier_updates.items():
