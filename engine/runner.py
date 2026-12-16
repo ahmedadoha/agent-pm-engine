@@ -37,6 +37,7 @@ from engine.schemas import (
     StatusFrontmatter,
     TaskItem,
     TasksFrontmatter,
+    atomic_write_json,
     atomic_write_text,
     dump_frontmatter,
     load_validated_frontmatter,
@@ -219,6 +220,14 @@ def run_project_partner(
     decisions_path = proj_dir / "DECISIONS_RISKS.md"
 
     plan_fm, plan_body = load_validated_frontmatter(plan_path, PlanFrontmatter)
+    project_md = proj_dir / "PROJECT.md"
+    brief_md = proj_dir / "BRIEF.md"
+    brief_changed = False
+    if brief_md.exists():
+        from engine.onboarding import brief_hash
+
+        current_hash = brief_hash(brief_md.read_text(encoding="utf-8"))
+        brief_changed = proj_cfg.brief_sha256 is not None and proj_cfg.brief_sha256 != current_hash
     tasks_fm, _ = load_validated_frontmatter(tasks_path, TasksFrontmatter)
     change_log_path = proj_dir / "CHANGE_LOG.md"
 
@@ -266,6 +275,14 @@ def run_project_partner(
         "external_files_sample": [f.__dict__ for f in scan.files[:40]],
         "external_excerpts": scan.excerpts,
         "pm_playbook": [item.to_dict() for item in playbook],
+        "project_description": project_md.read_text(encoding="utf-8")[:4000] if project_md.exists() else None,
+        "brief_changed": (
+            "The owner edited BRIEF.md since you last saw it. Compare it with project_description, "
+            "ask the owner briefly what changed, and propose task changes if needed."
+            if brief_changed
+            else None
+        ),
+        "owner_brief": brief_md.read_text(encoding="utf-8")[:3000] if brief_changed else None,
         "schedule_analysis": analysis.to_summary(),
         "pending_changes_awaiting_approval": [describe_change(c) for c in pending_before.changes],
     }
@@ -464,6 +481,14 @@ def run_project_partner(
                     atomic_write_text(tasks_path, render_tasks_markdown(tasks_fm))
             else:
                 nudge_blocked_reason = f"Prepared-Work Gate blocked nudge: {art_msg}"
+
+    if brief_md.exists():
+        from engine.onboarding import brief_hash
+
+        new_hash = brief_hash(brief_md.read_text(encoding="utf-8"))
+        if proj_cfg.brief_sha256 != new_hash:
+            proj_cfg.brief_sha256 = new_hash  # the PM has now seen this version
+            atomic_write_json(proj_dir / "config.json", proj_cfg.model_dump(mode="json"))
 
     decision_cards = build_decision_cards(tasks_fm, analysis, current_now)
     if decision_cards:

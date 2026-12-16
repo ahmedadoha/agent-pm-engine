@@ -197,3 +197,69 @@ def format_status_table(data_dir: Path) -> str:
     for r in rows:
         out.append(sep.join(r[i].ljust(widths[i]) for i in range(len(headers))))
     return "\n".join(out)
+
+
+def remove_project(data_dir: Path, slug: str) -> Path:
+    """Stop managing a project: move its Control Room folder to archive/. Never touches the real project folder."""
+    import shutil
+
+    proj_dir = data_dir / "projects" / slug
+    if not (proj_dir / "config.json").exists():
+        raise FileNotFoundError(f"Project '{slug}' not found.")
+    cfg = load_config(data_dir)
+    stamp = datetime.now(ZoneInfo(cfg.quiet_hours.timezone)).strftime("%Y%m%d-%H%M%S")
+    archive = data_dir / "archive" / f"{slug}-{stamp}"
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(proj_dir), str(archive))
+    state = load_state(data_dir, cfg.quiet_hours.timezone)
+    state.projects.pop(slug, None)
+    state.queued_notifications = [q for q in state.queued_notifications if q.project != slug]
+    save_state(data_dir, state)
+    git_commit_all(data_dir, f"Remove project {slug} (archived)")
+    return archive
+
+
+def rename_project(data_dir: Path, slug: str, new_slug: str, display_name: Optional[str] = None) -> ProjectConfig:
+    """Rename a project's ID (and optionally its display name) everywhere in the Control Room."""
+    from engine.schemas import TasksFrontmatter, load_validated_frontmatter, render_tasks_markdown
+
+    old_dir = data_dir / "projects" / slug
+    if not (old_dir / "config.json").exists():
+        raise FileNotFoundError(f"Project '{slug}' not found.")
+    proj = ProjectConfig.model_validate_json((old_dir / "config.json").read_text(encoding="utf-8"))
+    new = ProjectConfig.model_validate({**proj.model_dump(mode="json"), "slug": new_slug})
+    if display_name:
+        new.display_name = display_name
+    new_dir = data_dir / "projects" / new.slug
+    if new.slug != slug:
+        if new_dir.exists():
+            raise FileExistsError(f"Project '{new.slug}' already exists.")
+        old_dir.rename(new_dir)
+    atomic_write_json(new_dir / "config.json", new.model_dump(mode="json"))
+    tasks_path = new_dir / "TASKS.md"
+    if tasks_path.exists():
+        fm, _ = load_validated_frontmatter(tasks_path, TasksFrontmatter)
+        fm.project = new.slug
+        atomic_write_text(tasks_path, render_tasks_markdown(fm))
+    cfg = load_config(data_dir)
+    state = load_state(data_dir, cfg.quiet_hours.timezone)
+    if slug in state.projects:
+        state.projects[new.slug] = state.projects.pop(slug)
+    save_state(data_dir, state)
+    git_commit_all(data_dir, f"Rename project {slug} -> {new.slug}")
+    return new
+
+
+def set_project_path(data_dir: Path, slug: str, target_dir: str) -> ProjectConfig:
+    """Point a project at its real folder (read-only for the agents)."""
+    ok, msg = check_target_exists(target_dir)
+    if not ok:
+        raise FileNotFoundError(msg)
+    proj_dir = data_dir / "projects" / slug
+    if not (proj_dir / "config.json").exists():
+        raise FileNotFoundError(f"Project '{slug}' not found.")
+    proj = ProjectConfig.model_validate_json((proj_dir / "config.json").read_text(encoding="utf-8"))
+    proj.target_dir = str(Path(target_dir).expanduser().resolve())
+    atomic_write_json(proj_dir / "config.json", proj.model_dump(mode="json"))
+    git_commit_all(data_dir, f"Set folder for {slug}")
+    return proj

@@ -31,6 +31,31 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("status", help="Show all registered projects and next check-ins")
 
+    p_new = sub.add_parser(
+        "new-project",
+        help="Start a project from a freestyle brief (interview, then approve). Also usable step by step by coding agents.",
+    )
+    p_new.add_argument("--brief", help="Text file with your freestyle project description")
+    p_new.add_argument("--path", help="Optional: the project's real folder (read-only for agents)")
+    p_new.add_argument("--slug", help="Optional short project ID")
+    p_new.add_argument("--session", help="Continue an onboarding session (non-interactive mode)")
+    p_new.add_argument("--answers", help="File with your answers to the questions (non-interactive mode)")
+    p_new.add_argument("--change", help="File describing what to change in the draft (non-interactive mode)")
+    p_new.add_argument("--approve", action="store_true", help="Create the project from the reviewed draft")
+    p_new.add_argument("--non-interactive", action="store_true", help="Print the next step and exit (for coding agents)")
+
+    p_rm = sub.add_parser("remove", help="Stop managing a project (archived; your real folder is never touched)")
+    p_rm.add_argument("slug")
+    p_ren = sub.add_parser("rename", help="Rename a project's ID and/or display name")
+    p_ren.add_argument("slug")
+    p_ren.add_argument("new_slug")
+    p_ren.add_argument("--name", help="New display name")
+    p_path = sub.add_parser("set-path", help="Point a project at its real folder")
+    p_path.add_argument("slug")
+    p_path.add_argument("path")
+    p_edit = sub.add_parser("edit", help="Open a project's Control Room folder (brief, plan, tasks)")
+    p_edit.add_argument("slug")
+
     p_run = sub.add_parser("run", help="Manually run one Project Partner check-in")
     p_run.add_argument("--project", required=True, help="Project slug")
     p_run.add_argument("--strategic", action="store_true", help="Use weekly strategic challenger prompt/model")
@@ -50,6 +75,83 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--disable", action="store_true", help="Remove registered Agent PM tasks")
     group.add_argument("--status", action="store_true", help="Show status of Agent PM tasks")
     return parser
+
+
+def _cmd_new_project(args, data_dir) -> int:
+    """Interactive in a terminal; step by step (--non-interactive / --session) for coding agents."""
+    from datetime import datetime
+    from pathlib import Path
+    from zoneinfo import ZoneInfo
+
+    from engine.llm_router import LLMRouter
+    from engine.onboarding import (
+        answer_session,
+        approve_session,
+        describe_draft,
+        load_session,
+        revise_session,
+        start_session,
+    )
+    from engine.state_store import load_config
+
+    cfg = load_config(data_dir)
+    now = datetime.now(ZoneInfo(cfg.quiet_hours.timezone))
+    router = LLMRouter()
+
+    def show(session) -> None:
+        if session.status == "questions":
+            print(f"SESSION {session.id} — questions (answer them, then run with --session {session.id} --answers <file>):")
+            for i, q in enumerate(session.questions, 1):
+                print(f"  {i}. {q}")
+        elif session.status == "review":
+            print(describe_draft(session))
+            print(f"\nSESSION {session.id} — approve with --session {session.id} --approve, or change with --change <file>.")
+        else:
+            print(f"SESSION {session.id} is done (project '{session.slug}').")
+
+    with RunLock(data_dir):
+        if args.session:
+            if args.approve:
+                slug = approve_session(data_dir, args.session, now)
+                print(f"Project '{slug}' created.")
+                return 0
+            if args.answers:
+                show(answer_session(data_dir, cfg, router, args.session, Path(args.answers).read_text(encoding="utf-8")))
+                return 0
+            if args.change:
+                show(revise_session(data_dir, cfg, router, args.session, Path(args.change).read_text(encoding="utf-8")))
+                return 0
+            show(load_session(data_dir, args.session))
+            return 0
+
+        if args.brief:
+            brief = Path(args.brief).read_text(encoding="utf-8")
+        elif args.non_interactive:
+            print("Provide --brief <file> with the freestyle project description.")
+            return 1
+        else:
+            print("Describe the project in your own words. Finish with an empty line:")
+            lines = []
+            while True:
+                line = input()
+                if not line.strip():
+                    break
+                lines.append(line)
+            brief = "\n".join(lines)
+        session = start_session(data_dir, cfg, router, brief, now, target_dir=args.path, slug=args.slug)
+        if args.non_interactive:
+            show(session)
+            return 0
+        while session.status == "questions":
+            show(session)
+            session = answer_session(data_dir, cfg, router, session.id, input("Your answers: "))
+        while True:
+            show(session)
+            choice = input("Create this project? [y = yes / or type what to change]: ").strip()
+            if choice.lower() in ("y", "yes"):
+                print(f"Project '{approve_session(data_dir, session.id, now)}' created.")
+                return 0
+            session = revise_session(data_dir, cfg, router, session.id, choice)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -80,6 +182,33 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "status":
         print(format_status_table(data_dir))
+        return 0
+
+    if args.command == "new-project":
+        return _cmd_new_project(args, data_dir)
+
+    if args.command in ("remove", "rename", "set-path", "edit"):
+        from engine.control_room import remove_project, rename_project, set_project_path
+
+        with RunLock(data_dir):
+            if args.command == "remove":
+                print(f"Stopped managing '{args.slug}'. Archived to {remove_project(data_dir, args.slug)}")
+            elif args.command == "rename":
+                proj = rename_project(data_dir, args.slug, args.new_slug, args.name)
+                print(f"Renamed to '{proj.slug}' ({proj.display_name}).")
+            elif args.command == "set-path":
+                proj = set_project_path(data_dir, args.slug, args.path)
+                print(f"'{proj.slug}' now reads {proj.target_dir}")
+            else:
+                folder = data_dir / "projects" / args.slug
+                if not folder.exists():
+                    print(f"Project '{args.slug}' not found.")
+                    return 1
+                import os
+
+                if hasattr(os, "startfile"):
+                    os.startfile(str(folder))  # type: ignore[attr-defined]
+                print(f"Project files: {folder} (BRIEF.md, PROJECT.md, PLAN.md, TASKS.md)")
         return 0
 
     if args.command == "run":
