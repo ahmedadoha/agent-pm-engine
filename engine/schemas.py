@@ -160,6 +160,7 @@ class ProjectConfig(BaseModel):
     model_override: Optional[ModelRoleConfig] = None
     enabled: bool = True
     send_drafts_to_phone: bool = True  # false = keep prepared drafts on the PC only
+    brief_sha256: Optional[str] = None  # fingerprint of BRIEF.md the PM last saw
 
     @field_validator("slug")
     @classmethod

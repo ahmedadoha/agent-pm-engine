@@ -149,6 +149,18 @@ Then run the built-in health check:
   .\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" add side_project_pm --path "C:\Projects\side-project" --snooze-until "2027-01-15"
   ```
 
+### Easiest way — start a project with "new project"
+
+Write a few lines about the project **in your own words** (what it is, why it matters, what you want to reach) and say **`new project`** — in Telegram (paste the text or attach a file), or in Claude Code, Codex or Antigravity inside this repo (they follow `AGENTS.md`; Claude Code also has `/new-project`). On the PC you can also run:
+
+```powershell
+.\.venv\Scripts\python.exe pm.py --data-dir "C:\PM_Data" new-project --brief my_brief.md --path "C:\Projects\my-app"
+```
+
+The project's PM reads your brief, asks **only about what's missing**, then shows a draft: a standard project description (`PROJECT.md`: goal, why it matters, what you want from it, success, deadlines, constraints), milestones and first tasks with estimates and dependencies. Approve it (or say what to change) and the project is created. Your original text stays in `BRIEF.md`; if you edit it later, the PM notices and checks with you. Manage projects with `pm.py remove <slug>` (archived, your folder untouched), `pm.py rename <slug> <new>`, `pm.py set-path <slug> <folder>` and `pm.py edit <slug>`.
+
+The manual setup below still works if you prefer it.
+
 ### Step 4 — Introduce Each Project to Its Agent (Scope, Goals, Priorities & Milestones)
 
 Right after you run `pm.py add <agent_name>`, the engine automatically creates starter files for that agent at `C:\PM_Data\projects\<agent_name>\`.

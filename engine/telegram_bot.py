@@ -214,6 +214,10 @@ def parse_telegram_command(text: str) -> ParsedCommand:
     if m_reason:
         return ParsedCommand(kind="reason", target=m_reason.group(1), arg=m_reason.group(2), raw=text)
 
+    m_new = re.match(r"^(?:start\s+)?new\s+project\b[:\s]*(.*)$", cleaned, flags=re.IGNORECASE | re.DOTALL)
+    if m_new:
+        return ParsedCommand(kind="new_project", arg=m_new.group(1).strip(), raw=text)
+
     if re.match(r"^(help|\?|commands)$", cleaned, flags=re.IGNORECASE):
         return ParsedCommand(kind="help", raw=text)
     if re.match(r"^status$", cleaned, flags=re.IGNORECASE):
@@ -267,10 +271,15 @@ def apply_command(
     cmd: "ParsedCommand",
     acks: list,
     wake_messages: dict[str, str],
+    router: Any = None,
 ) -> None:
     """Apply one parsed owner command (typed, tapped or confirmed from plain language)."""
     tz = ZoneInfo(cfg.quiet_hours.timezone)
-    if cmd.kind == "help":
+    if cmd.kind == "new_project":
+        from engine.onboarding import telegram_start
+
+        acks.extend(telegram_start(data_dir, state, cfg, now, cmd.arg or "", router))
+    elif cmd.kind == "help":
         acks.append(HELP_TEXT)
     elif cmd.kind == "status":
         from engine.owner_actions import status_summary
@@ -440,7 +449,7 @@ def poll_and_apply_commands(
     from engine.telegram_ui import handle_callback, handle_free_text
 
     def apply_text(command_text: str) -> None:
-        apply_command(data_dir, state, cfg, now, parse_telegram_command(command_text), acks, wake_messages)
+        apply_command(data_dir, state, cfg, now, parse_telegram_command(command_text), acks, wake_messages, router)
 
     for upd in updates:
         cq = upd.get("callback_query")
@@ -463,7 +472,8 @@ def poll_and_apply_commands(
             continue
         text = str(msg.get("text") or msg.get("caption") or "").strip()
         document = msg.get("document")
-        if document and state.awaiting_input is not None and hasattr(tg, "download_file"):
+        wants_doc = state.awaiting_input is not None or re.match(r"^(start\s+)?new\s+project", text, re.IGNORECASE)
+        if document and wants_doc and hasattr(tg, "download_file"):
             raw = tg.download_file(str(document.get("file_id", "")))
             if raw:
                 text = (text + "\n\n" + raw.decode("utf-8", errors="replace")).strip()
@@ -480,7 +490,7 @@ def poll_and_apply_commands(
             continue
 
         try:
-            apply_command(data_dir, state, cfg, now, cmd, acks, wake_messages)
+            apply_command(data_dir, state, cfg, now, cmd, acks, wake_messages, router)
         except Exception as exc:  # one bad command must not drop the rest of the batch
             acks.append(f"Could not process '{text[:40]}': {exc}")
 
