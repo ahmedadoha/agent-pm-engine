@@ -250,8 +250,15 @@ reasons every time would make the system tiring and the owner would stop using i
    when it's wrong.
 5. **What counts as a "skip"** (for "after 2 skips" in #14): only when the owner says `later` or
    taps a delay button. **Ignored reminders stay neutral** (consistent with the earlier decision).
-6. **Who decides what:** code decides the order of checks and the mode (blocked / priorities /
-   time-or-procrastination / deep work / unclear); the AI only reads the owner's free-text reply
-   to extract the reason, and writes the content (drafts, Execution Pack, A/B options, follow-up
-   messages).
+6. **Who decides what — labels:** the **AI sets labels** on a task (delay reason, blocker with
+   who/until when, work type) from what it can see: the owner's replies, the Portfolio Manager's
+   priorities, and what the task is. **The owner can set or change any label with one tap, and the
+   owner's label always wins** over the AI's. **The code never reads free text and never guesses a
+   label:** it only reads the label that is there and applies a small fixed table
+   (blocked → Unblocking Mode, deep work → Execution Pack, unclear → 70% draft, no label / time /
+   putting off → the 4 friendly steps, not important → offer to drop or park). The AI then writes
+   the content (drafts, Execution Pack, A/B options, follow-up messages).
+7. **Until Step 4 (Charter):** when a task slips because of priorities, the PM sends the owner a
+   decision card instead of negotiating with the Portfolio Manager, and focus-time blocks are
+   suggested to the owner rather than booked.
 
