@@ -328,3 +328,13 @@ def add_owner_task(
     _log(data_dir, slug, now, f"Owner added {task_id}: {title.strip()[:200]}")
     return f"Added {task_id} to {slug}: {title.strip()[:200]}"
 
+
+def add_owner_note(data_dir: Path, slug: str, text: str, now: datetime) -> str:
+    """Quick context or evidence from the phone; the PM reads it first at its next check-in."""
+    path = data_dir / "projects" / slug / "NOTES_FROM_OWNER.md"
+    if not path.parent.exists():
+        return f"Project '{slug}' not found."
+    existing = path.read_text(encoding="utf-8") if path.exists() else "# Notes from the owner\n"
+    atomic_write_text(path, existing.rstrip() + f"\n- {now.isoformat(timespec='minutes')} {text.strip()[:2000]}\n")
+    return f"Noted for {slug}."
+

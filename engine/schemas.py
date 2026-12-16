@@ -150,6 +150,8 @@ class PortfolioState(BaseModel):
     awaiting_input: Optional[AwaitingInput] = None
     last_digest_date: Optional[str] = None
     last_weekly_summary: str = ""
+    last_governance_date: Optional[str] = None
+    outbox_alerts: list[dict[str, Any]] = Field(default_factory=list)  # strategic alerts to send
 
 
 class ProjectConfig(BaseModel):
@@ -309,6 +311,7 @@ class StatusFrontmatter(BaseModel):
     milestone_buffers_days: dict[str, Optional[float]] = Field(default_factory=dict)
     schedule_warnings: list[str] = Field(default_factory=list)
     pending_change_count: int = 0
+    strategic_alert: Optional[dict[str, Any]] = None
 
 
 def atomic_write_text(path: Path, content: str) -> None:

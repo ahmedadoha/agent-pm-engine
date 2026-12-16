@@ -71,6 +71,28 @@ class PartnerRunResult:
     schedule_warnings: list[str] = field(default_factory=list)
     nudge_task_id: Optional[str] = None
     decision_cards: list[dict] = field(default_factory=list)
+    strategic_alert: Optional[dict] = None
+    priority_request: Optional[str] = None
+
+
+def _clean_alert(raw: Any) -> Optional[dict]:
+    """Strategic alert from the AI: only 'watch' / 'high' with a message are kept (quiet otherwise)."""
+    if not isinstance(raw, dict):
+        return None
+    level = str(raw.get("level") or "none").lower()
+    message = str(raw.get("message") or "").strip()
+    if level not in ("watch", "high") or not message:
+        return None
+    try:
+        confidence = float(raw.get("confidence")) if raw.get("confidence") is not None else None
+    except (TypeError, ValueError):
+        confidence = None
+    return {
+        "level": level,
+        "message": message[:400],
+        "evidence": str(raw.get("evidence") or "")[:600],
+        "confidence": confidence,
+    }
 
 
 def project_daily_capacity_hours(cfg, state) -> float:
@@ -138,6 +160,48 @@ def _deferred_block_reason(
         if due is not None and due - now <= timedelta(hours=deadline_buffer_hours):
             return None  # hard deadline is close: remind anyway
     return f"Owner deferred {task_id} until {task.deferred_until[:16]}; reminder held back."
+
+
+def _strategic_review_due(data_dir: Path, slug: str, tier: str, now: datetime) -> bool:
+    interval = {"high": 6, "medium": 27}.get(tier)
+    if interval is None:
+        return False
+    plan_path = data_dir / "projects" / slug / "PLAN.md"
+    try:
+        plan_fm, _ = load_validated_frontmatter(plan_path, PlanFrontmatter)
+    except Exception:
+        return False
+    if not plan_fm.last_strategic_review:
+        return True
+    try:
+        last = parse_deadline(plan_fm.last_strategic_review, now.tzinfo)
+    except ValueError:
+        return True
+    return (now - last).days >= interval
+
+
+def _recent_portfolio_decisions(data_dir: Path, now: datetime) -> list[str]:
+    from engine.charter import recent_decisions
+
+    return recent_decisions(data_dir, now)[-40:]
+
+
+def _deep_critical_tasks(data_dir: Path) -> list[dict]:
+    out: list[dict] = []
+    for proj_cfg in list_project_configs(data_dir):
+        tasks_path = data_dir / "projects" / proj_cfg.slug / "TASKS.md"
+        status_path = data_dir / "projects" / proj_cfg.slug / "STATUS.md"
+        if not tasks_path.exists() or not status_path.exists():
+            continue
+        try:
+            fm, _ = load_validated_frontmatter(tasks_path, TasksFrontmatter)
+            status, _ = load_validated_frontmatter(status_path, StatusFrontmatter)
+        except Exception:
+            continue
+        for t in fm.tasks:
+            if t.is_active and t.work_type == "deep" and t.id in status.critical_task_ids:
+                out.append({"project": proj_cfg.slug, "task_id": t.id, "title": t.title, "hours": t.effective_hours})
+    return out
 
 
 MAX_CARDS_PER_RUN = 2
@@ -214,6 +278,21 @@ def run_project_partner(
         )
 
     scan = scan_project_readonly(proj_cfg.target_dir)
+    # Change-aware view (idea #7): what changed since the last check, media files included
+    from engine.sandbox import compare_snapshots, git_log_since, snapshot_project
+
+    snapshot_path = data_dir / "projects" / slug / ".scan_snapshot.json"
+    new_snapshot = snapshot_project(proj_cfg.target_dir)
+    previous_scan_at: Optional[str] = None
+    changes_since_last = None
+    if snapshot_path.exists():
+        try:
+            old = json.loads(snapshot_path.read_text(encoding="utf-8"))
+            previous_scan_at = old.get("scanned_at")
+            changes_since_last = compare_snapshots(old.get("files", {}), new_snapshot)
+        except (ValueError, AttributeError):
+            changes_since_last = None
+    commits_since_last = git_log_since(proj_cfg.target_dir, previous_scan_at)
     plan_path = proj_dir / "PLAN.md"
     tasks_path = proj_dir / "TASKS.md"
     status_path = proj_dir / "STATUS.md"
@@ -251,7 +330,13 @@ def run_project_partner(
     )
     pending_before = load_pending(data_dir, slug)
     project_tier = state.projects[slug].priority_tier if slug in state.projects else "medium"
-    playbook = build_playbook(tasks_fm, analysis, project_tier, current_now)
+    from engine.charter import load_charter
+
+    has_charter = load_charter(data_dir) is not None
+    playbook = build_playbook(tasks_fm, analysis, project_tier, current_now, has_charter=has_charter)
+    notes_path = proj_dir / "NOTES_FROM_OWNER.md"
+    prefs_path = proj_dir / "OWNER_PREFERENCES.md"
+    feedback_path = proj_dir / "FEEDBACK_LOG.jsonl"
     playbook_by_task = {item.task_id: item for item in playbook}
     escalate_tasks = [t for t in tasks_fm.tasks if playbook_by_task.get(t.id) and playbook_by_task[t.id].mode == "escalated"]
 
@@ -274,6 +359,18 @@ def run_project_partner(
         "decisions_risks": decisions_path.read_text(encoding="utf-8")[:2000] if decisions_path.exists() else "",
         "external_files_sample": [f.__dict__ for f in scan.files[:40]],
         "external_excerpts": scan.excerpts,
+        "changes_since_last_check": changes_since_last,
+        "commits_since_last_check": commits_since_last,
+        "owner_notes": notes_path.read_text(encoding="utf-8")[-3000:] if notes_path.exists() else None,
+        "owner_preferences": prefs_path.read_text(encoding="utf-8")[:2000] if prefs_path.exists() else None,
+        "recent_feedback": (
+            feedback_path.read_text(encoding="utf-8").splitlines()[-30:]
+            if strategic and feedback_path.exists()
+            else None
+        ),
+        "portfolio_charter": (data_dir / "CHARTER.md").read_text(encoding="utf-8")[:3000]
+        if strategic and has_charter
+        else None,
         "pm_playbook": [item.to_dict() for item in playbook],
         "project_description": project_md.read_text(encoding="utf-8")[:4000] if project_md.exists() else None,
         "brief_changed": (
@@ -380,6 +477,7 @@ def run_project_partner(
                 },
                 "schedule_warnings": analysis.warnings,
                 "pending_change_count": len(pending_after.changes),
+                "strategic_alert": _clean_alert(payload.get("strategic_alert")),
             }
         )
         status_body = f"# Status — {proj_cfg.display_name}\n\n{status_fm.summary}\n"
@@ -453,7 +551,8 @@ def run_project_partner(
     # Prepared-Work Gate: block outgoing task nudge unless a real non-empty artifact exists
     nudge_text: Optional[str] = None
     nudge_blocked_reason: Optional[str] = None
-    raw_nudge = (payload.get("telegram_nudge") or "").strip()
+    # Strategic reviews never send task reminders; their result is the alert (if any).
+    raw_nudge = "" if strategic else (payload.get("telegram_nudge") or "").strip()
     if raw_nudge:
         nudge_tid = payload.get("nudge_task_id")
         deferred_reason = _deferred_block_reason(tasks_fm, nudge_tid, current_now, cfg.schedule_bounds.deadline_buffer_hours)
@@ -481,6 +580,30 @@ def run_project_partner(
                     atomic_write_text(tasks_path, render_tasks_markdown(tasks_fm))
             else:
                 nudge_blocked_reason = f"Prepared-Work Gate blocked nudge: {art_msg}"
+
+    # Remember what the PM has now seen (change-aware scan)
+    atomic_write_json(
+        snapshot_path, {"scanned_at": current_now.isoformat(timespec="seconds"), "files": new_snapshot}
+    )
+
+    # Priority request to the Portfolio Manager (only with a Charter)
+    priority_request = None
+    if has_charter and payload.get("priority_request"):
+        from engine.charter import add_priority_request
+
+        priority_request = add_priority_request(data_dir, slug, payload.get("priority_request"), current_now)
+
+    # Strategic review results (idea #6) and owner preferences (idea #11)
+    strategic_alert = _clean_alert(payload.get("strategic_alert"))
+    prefs_update = payload.get("owner_preferences_update")
+    if strategic:
+        plan_fm.last_strategic_review = current_now.isoformat(timespec="seconds")
+        atomic_write_text(plan_path, dump_frontmatter(plan_fm.model_dump(mode="json"), plan_body))
+        if isinstance(prefs_update, str) and prefs_update.strip():
+            atomic_write_text(
+                prefs_path,
+                "# What the owner likes (updated weekly from feedback — edit freely)\n\n" + prefs_update.strip() + "\n",
+            )
 
     if brief_md.exists():
         from engine.onboarding import brief_hash
@@ -510,6 +633,8 @@ def run_project_partner(
         schedule_warnings=analysis.warnings,
         nudge_task_id=(payload.get("nudge_task_id") if nudge_text else None),
         decision_cards=decision_cards,
+        strategic_alert=strategic_alert,
+        priority_request=priority_request.task_id if priority_request else None,
     )
 
 
@@ -520,6 +645,7 @@ def run_portfolio_review(
     free_hours_override: Optional[float] = None,
     owner_instruction: Optional[str] = None,
     state=None,
+    run_strategic: bool = True,
 ) -> Path:
     """Run Portfolio Manager across all STATUS.md files to produce WEEKLY_PLAN.md and update tiers.
 
@@ -538,6 +664,27 @@ def run_portfolio_review(
         if free_hours_override is not None
         else get_weekly_free_hours(cfg, current_now)
     )
+
+    # Strategic reviews first (idea #6), so their findings feed the plan: weekly for high-priority
+    # projects, monthly for medium ones, never for low / paused.
+    if run_strategic and owner_instruction is None:
+        for proj_cfg in list_project_configs(data_dir):
+            st = state.projects.get(proj_cfg.slug)
+            if st is None or not proj_cfg.enabled or not _strategic_review_due(data_dir, proj_cfg.slug, st.priority_tier, current_now):
+                continue
+            try:
+                save_state(data_dir, state)
+                res = run_project_partner(data_dir, proj_cfg.slug, strategic=True, router=router, now=current_now)
+                fresh = load_state(data_dir, cfg.quiet_hours.timezone)
+                state.projects = fresh.projects
+                state.monthly_spend_usd = fresh.monthly_spend_usd
+                if res.strategic_alert:
+                    state.outbox_alerts.append({"project": proj_cfg.slug, **res.strategic_alert})
+            except Exception as exc:  # one failing review must not stop the weekly plan
+                state.outbox_alerts.append(
+                    {"project": proj_cfg.slug, "level": "watch", "message": f"Strategic review failed: {exc}",
+                     "evidence": "", "confidence": None, "internal": True}
+                )
 
     project_summaries: list[dict[str, Any]] = []
     for proj_cfg in list_project_configs(data_dir):
@@ -565,6 +712,12 @@ def run_portfolio_review(
             "weekly_available_hours": available_hours,
             "projects": project_summaries,
             "owner_instruction": owner_instruction,
+            "portfolio_charter": (data_dir / "CHARTER.md").read_text(encoding="utf-8")[:3000]
+            if (data_dir / "CHARTER.md").exists()
+            else None,
+            "decisions_this_week": _recent_portfolio_decisions(data_dir, current_now),
+            "deep_work_needing_focus": _deep_critical_tasks(data_dir),
+            "strategic_alerts_this_week": [a for a in state.outbox_alerts if not a.get("internal")],
             "current_plan": (data_dir / "WEEKLY_PLAN.md").read_text(encoding="utf-8")[:4000]
             if owner_instruction and (data_dir / "WEEKLY_PLAN.md").exists()
             else None,

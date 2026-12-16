@@ -72,6 +72,12 @@ GUIDANCE = {
     "escalated": "Skipped 3+ times. Don't remind the owner; flag it for the weekly plan review.",
 }
 
+NEGOTIATE_GUIDANCE = (
+    "Delayed because other priorities come first. Advocate for your project: return a "
+    "`priority_request` {task_id, hours_needed, impact} with the concrete delay impact (slack, milestone). "
+    "The Portfolio Manager decides under the Charter; don't ask the owner unless it escalates."
+)
+
 DEEP_WORK_GUIDANCE = (
     "This is DEEP WORK: never split it into fake 15-minute steps. Prepare a complete Execution Pack in "
     "prepared_draft (simple step-by-step guide, checklist, references, scripts, asset pointers) so no "
@@ -152,8 +158,13 @@ def build_playbook(
     analysis: Optional[ScheduleAnalysis],
     project_tier: str,
     now: datetime,
+    has_charter: bool = False,
 ) -> list[PlaybookItem]:
-    """Playbook entries for every open, delayed task the owner hasn't parked with `later`."""
+    """Playbook entries for every open, delayed task the owner hasn't parked with `later`.
+
+    With a Portfolio Charter, priority conflicts are negotiated with the Portfolio Manager
+    (a `priority_request`) instead of going to the owner.
+    """
     items: list[PlaybookItem] = []
     for task in tasks_fm.tasks:
         if not task.is_active or not _is_delayed(task, now):
@@ -164,6 +175,8 @@ def build_playbook(
         mode, basis = choose_mode(task, project_tier, now)
         deep = task.work_type == "deep"
         guidance = GUIDANCE[mode]
+        if mode == "priority_decision" and has_charter:
+            guidance = NEGOTIATE_GUIDANCE
         if deep and mode not in ("escalated", "offer_drop"):
             guidance = guidance + " " + DEEP_WORK_GUIDANCE
         if analysis is not None and task.id in analysis.timings:

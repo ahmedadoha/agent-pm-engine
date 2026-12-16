@@ -117,12 +117,12 @@ def ensure_local_git_repo(data_dir: Path) -> None:
     """Initialize PM_Data as a local-only Git repo (no remote) for instant Undo."""
     data_dir.mkdir(parents=True, exist_ok=True)
     gitignore_path = data_dir / ".gitignore"
-    desired_ignore = ".env\nrun.lock\n__pycache__/\n*.tmp\n"
+    desired_ignore = ".env\nrun.lock\n__pycache__/\n*.tmp\n.scan_snapshot.json\n"
     if not gitignore_path.exists():
         atomic_write_text(gitignore_path, desired_ignore)
     else:
         existing = gitignore_path.read_text(encoding="utf-8")
-        missing = [line for line in [".env", "run.lock"] if line not in existing.splitlines()]
+        missing = [line for line in [".env", "run.lock", ".scan_snapshot.json"] if line not in existing.splitlines()]
         if missing:
             atomic_write_text(gitignore_path, existing.rstrip() + "\n" + "\n".join(missing) + "\n")
 

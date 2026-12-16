@@ -62,6 +62,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("portfolio-review", help="Run Portfolio Manager across all projects")
     sub.add_parser("changes", help="List task changes waiting for your approval")
+    sub.add_parser("charter", help="Agree or update the Portfolio Charter with the Portfolio Manager (interview)")
     p_approve = sub.add_parser("approve", help="Approve a waiting task change")
     p_approve.add_argument("change_id", help="Change ID, e.g. C3F2A1")
     p_reject = sub.add_parser("reject", help="Reject a waiting task change")
@@ -241,11 +242,43 @@ def main(argv: list[str] | None = None) -> int:
             weekly_path = run_portfolio_review(data_dir)
             cfg = load_config(data_dir)
             state = load_state(data_dir, cfg.quiet_hours.timezone)
-            sent = send_weekly_plan(
-                data_dir, state, cfg, weekly_path, datetime.now(ZoneInfo(cfg.quiet_hours.timezone)), TelegramClient()
-            )
+            from engine.telegram_ui import send_alerts
+
+            tg = TelegramClient()
+            now = datetime.now(ZoneInfo(cfg.quiet_hours.timezone))
+            sent = send_weekly_plan(data_dir, state, cfg, weekly_path, now, tg)
+            if state.outbox_alerts:
+                send_alerts(data_dir, state, cfg, now, tg)
         print(f"Updated {weekly_path}" + (" and sent it to Telegram" if sent else " (queued for Telegram)"))
         return 0
+
+    if args.command == "charter":
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        from engine.charter import charter_approve, charter_draft, charter_start, describe_charter_draft
+        from engine.llm_router import LLMRouter
+        from engine.state_store import load_config
+
+        cfg = load_config(data_dir)
+        router = LLMRouter()
+        with RunLock(data_dir):
+            questions = charter_start(data_dir, cfg, router, None)
+            answers = []
+            if questions:
+                print("Portfolio Manager questions:")
+                for i, q in enumerate(questions, 1):
+                    print(f"  {i}. {q}")
+                answers = [input("Your answers: ")]
+            draft = charter_draft(data_dir, cfg, router, None, questions, answers)
+            while True:
+                print(describe_charter_draft(draft))
+                choice = input("Use this Charter? [y = yes / or type what to change]: ").strip()
+                if choice.lower() in ("y", "yes"):
+                    charter_approve(data_dir, draft, datetime.now(ZoneInfo(cfg.quiet_hours.timezone)))
+                    print(f"Saved {data_dir / 'CHARTER.md'}")
+                    return 0
+                draft = charter_draft(data_dir, cfg, router, None, questions, answers, change_request=choice, previous=draft)
 
     if args.command in ("changes", "approve", "reject"):
         from datetime import datetime
