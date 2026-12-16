@@ -155,6 +155,13 @@ Instead, when a task is slipping from plain inertia, the PM rotates through four
    and ask warmly: *"This one seems heavy right now — is part of it tedious that I can prep/automate
    further, or should we officially move it to Thursday so I stop bugging you until then?"*
 
+**How the reason is known (decision #15):** the owner never has to explain upfront. The PM
+checks, in order: a known technical/external block → a priority conflict from the Portfolio
+Manager → otherwise it assumes the owner is short on time or putting it off and starts the
+4-step persistence above. Any reply from the owner (free text or one button tap) is read and the
+reason is re-classified (e.g. to *Blocked*). Work type (deep work or not) is inferred the same way.
+Only an explicit `later` / delay button counts as a skip; ignored reminders stay neutral.
+
 A delay that hits a **hard deadline** is never accepted quietly. It's flagged clearly and needs
 the owner's confirmation.
 
