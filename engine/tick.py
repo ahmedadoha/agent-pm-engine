@@ -13,7 +13,7 @@ from engine.runner import run_project_partner
 from engine.scheduler import is_project_due
 from engine.state_store import RunLock, list_project_configs, load_config, load_state, save_state
 from engine.telegram_bot import TelegramClient, poll_and_apply_commands
-from engine.telegram_ui import flush_queue, maybe_send_daily_digest, send_partner_result
+from engine.telegram_ui import flush_queue, maybe_send_daily_digest, send_alerts, send_partner_result
 
 
 @dataclass
@@ -22,6 +22,29 @@ class TickResult:
     llm_calls_made: int = 0
     nudges_sent: int = 0
     nudges_queued: int = 0
+
+
+def _daily_governance(data_dir, state, cfg, now, router, client) -> None:
+    """Once a day: the Portfolio Manager decides what the Charter covers (before the owner's digest)."""
+    from engine.charter import charter_proposal_messages, load_charter, run_governance
+    from engine.telegram_bot import is_quiet_hours
+
+    today = now.date().isoformat()
+    if state.last_governance_date == today or is_quiet_hours(cfg, now) or load_charter(data_dir) is None:
+        return
+    state.last_governance_date = today
+    try:
+        lines = run_governance(data_dir, cfg, state, router, now)
+    except Exception as exc:  # never block the tick
+        lines = [f"Portfolio Manager couldn't review pending items today: {exc}"]
+    save_state(data_dir, state)
+    from engine.telegram_ui import deliver
+
+    if lines:
+        deliver(data_dir, state, cfg, "portfolio", "Decided under your Charter today:\n" + "\n".join(f"• {l}" for l in lines),
+                now, client, counts_as_nudge=False)
+    for text, rows in charter_proposal_messages(data_dir):
+        deliver(data_dir, state, cfg, "portfolio", text, now, client, buttons=rows, counts_as_nudge=False)
 
 
 def run_hourly_tick(
@@ -54,7 +77,10 @@ def run_hourly_tick(
             router=active_router,
         )
         flush_queue(data_dir, state, cfg, current_now, tg)
+        _daily_governance(data_dir, state, cfg, current_now, active_router, tg)
         maybe_send_daily_digest(data_dir, state, cfg, current_now, tg)
+        if state.outbox_alerts:
+            send_alerts(data_dir, state, cfg, current_now, tg)
 
         due_slugs: list[str] = []
         for proj in list_project_configs(data_dir):
@@ -84,6 +110,10 @@ def run_hourly_tick(
             )
             if partner_res.status == "ok":
                 result.llm_calls_made += 1
+            if partner_res.strategic_alert:
+                alert_state = load_state(data_dir, cfg.quiet_hours.timezone)
+                alert_state.outbox_alerts.append({"project": slug, **partner_res.strategic_alert})
+                send_alerts(data_dir, alert_state, cfg, current_now, tg)
             if partner_res.nudge_text or partner_res.decision_cards:
                 fresh_state = load_state(data_dir, cfg.quiet_hours.timezone)
                 sent, queued = send_partner_result(

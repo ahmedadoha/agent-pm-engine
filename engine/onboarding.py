@@ -372,7 +372,7 @@ def handle_onboarding_text(
     if pending.kind == "onboard_change":
         session = revise_session(data_dir, cfg, router, pending.data["session"], text, state=state)
         return _after_step(state, now, session), {}
-    if pending.kind == "charter_answer":
+    if pending.kind in ("charter_answer", "charter_answer_change"):
         try:
             from engine.charter import handle_charter_text
         except ImportError:

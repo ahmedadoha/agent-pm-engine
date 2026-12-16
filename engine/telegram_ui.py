@@ -298,6 +298,12 @@ def handle_callback(
         )
         _await(state, "card_reason", now, slug=slug, task_id=task_id, data={"option": label})
         out.append(f"Decision logged for {task_id}: {label}. Optional: reply with a one-line reason.")
+    elif action == "sa" and len(parts) == 2:
+        wake[parts[1]] = (
+            "The owner wants to discuss your latest strategic note. Explain it simply, with the evidence, "
+            "and propose 2-3 concrete options."
+        )
+        out.append(f"OK — {parts[1]}'s manager will explain the note and the options at its next check-in.")
     elif action == "plan_ok":
         _log_decision_portfolio(data_dir, now, "Owner approved the weekly plan")
         out.append("Weekly plan approved.")
@@ -367,6 +373,8 @@ Commands (use exact syntax; task IDs and project slugs from the context only):
 - snooze <PROJECT> <N>d
 - status / changes / help
 - @<PROJECT> <message>   (pass information or a request to that project's manager)
+- note <PROJECT> <text or link>   (evidence / context for the project, no reply needed)
+- charter                (agree or update the Portfolio Charter)
 - new project            (start a new project)
 Return ONLY JSON: {"command": "<command or null>", "confidence": 0.0-1.0}.
 Use null if the message doesn't match anything. Never invent IDs."""
@@ -446,6 +454,7 @@ def handle_free_text(
             handled = None
         if handled is not None:
             return handled
+        state.awaiting_input = pending  # not an answer to this question: keep waiting for it
 
     if router is None:
         out.append(did_you_mean(text))
@@ -476,3 +485,26 @@ def handle_free_text(
     rows = [[btn("✅ Yes", "nl_y", token), btn("❌ No", "nl_n", token)]]
     out.append((f"Did you mean: {command} ?", rows))
     return out, wake
+
+
+def send_alerts(data_dir: Path, state: PortfolioState, cfg: PortfolioConfig, now: datetime, client: Any) -> int:
+    """Strategic alerts: one or two lines with evidence and confidence, and a Discuss button."""
+    sent = 0
+    remaining = []
+    for alert in state.outbox_alerts:
+        slug = str(alert.get("project") or "portfolio")
+        conf = alert.get("confidence")
+        conf_txt = f" (confidence {conf:.0%})" if isinstance(conf, (int, float)) else ""
+        icon = "🔴" if alert.get("level") == "high" else "🟡"
+        text = f"{icon} Strategic note: {alert.get('message', '')}{conf_txt}"
+        if alert.get("evidence"):
+            text += f"\nBased on: {alert['evidence']}"
+        rows = [[btn("💬 Discuss", "sa", slug)]] if not alert.get("internal") else None
+        if deliver(data_dir, state, cfg, slug, text, now, client, buttons=rows, counts_as_nudge=False):
+            sent += 1
+        elif not client.configured:
+            remaining.append(alert)
+    state.outbox_alerts = remaining
+    save_state(data_dir, state)
+    return sent
+

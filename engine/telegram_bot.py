@@ -220,6 +220,11 @@ def parse_telegram_command(text: str) -> ParsedCommand:
 
     if re.match(r"^(help|\?|commands)$", cleaned, flags=re.IGNORECASE):
         return ParsedCommand(kind="help", raw=text)
+    m_note = re.match(r"^note\s+([A-Za-z0-9_-]+)\s+(.+)$", cleaned, flags=re.IGNORECASE | re.DOTALL)
+    if m_note:
+        return ParsedCommand(kind="note", target=m_note.group(1).lower(), arg=m_note.group(2).strip(), raw=text)
+    if re.match(r"^charter$", cleaned, flags=re.IGNORECASE):
+        return ParsedCommand(kind="charter", raw=text)
     if re.match(r"^status$", cleaned, flags=re.IGNORECASE):
         return ParsedCommand(kind="status", raw=text)
     m_add = re.match(r"^add\s+([A-Za-z0-9_-]+)\s+(.+)$", cleaned, flags=re.IGNORECASE)
@@ -259,6 +264,7 @@ HELP_TEXT = (
     "done T-01 [2h] · later T-01 [3d] [reason] · blocked T-01 <what> [until <date|3d>] · unblocked T-01\n"
     "reason T-01 no_time|priorities|putting_off|unclear|not_important · deep|normal T-01\n"
     "add <project> <task title> · status · changes · approve <ID> · reject <ID>\n"
+    "note <project> <text/link> · charter · new project\n"
     "snooze <project> 3d · @<project> <message> · pause|kill <project> → confirm <token>"
 )
 
@@ -279,6 +285,14 @@ def apply_command(
         from engine.onboarding import telegram_start
 
         acks.extend(telegram_start(data_dir, state, cfg, now, cmd.arg or "", router))
+    elif cmd.kind == "charter":
+        from engine.charter import telegram_charter_start
+
+        acks.extend(telegram_charter_start(data_dir, state, cfg, now, router))
+    elif cmd.kind == "note" and cmd.target and cmd.arg:
+        from engine.owner_actions import add_owner_note
+
+        acks.append(add_owner_note(data_dir, cmd.target, cmd.arg, now))
     elif cmd.kind == "help":
         acks.append(HELP_TEXT)
     elif cmd.kind == "status":

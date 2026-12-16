@@ -213,3 +213,52 @@ def verify_prepared_artifact(
     if candidate.stat().st_size == 0:
         return False, candidate, f"Prepared artifact is empty: {candidate}"
     return True, candidate, "OK"
+
+
+def snapshot_project(target_dir: str, max_files: int = 5000) -> dict[str, list]:
+    """Name → [size, mtime] for every file (media included), read-only. Used to spot changes."""
+    ok, _ = check_target_exists(target_dir)
+    if not ok:
+        return {}
+    root = Path(target_dir).resolve()
+    snap: dict[str, list] = {}
+    for current_root, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
+        for fname in sorted(filenames):
+            if fname.lower() in SECRET_FILENAMES:
+                continue
+            fpath = Path(current_root) / fname
+            try:
+                stat = fpath.stat()
+            except OSError:
+                continue
+            snap[fpath.relative_to(root).as_posix()] = [stat.st_size, int(stat.st_mtime)]
+            if len(snap) >= max_files:
+                return snap
+    return snap
+
+
+def compare_snapshots(old: dict[str, list], new: dict[str, list], limit: int = 40) -> dict[str, list]:
+    """What changed since the last check: added / modified / deleted files (with sizes)."""
+    added = [f"{p} ({new[p][0]} bytes)" for p in sorted(set(new) - set(old))]
+    deleted = sorted(set(old) - set(new))
+    modified = [f"{p} ({new[p][0]} bytes)" for p in sorted(set(new) & set(old)) if new[p] != old[p]]
+    return {"added": added[:limit], "modified": modified[:limit], "deleted": deleted[:limit],
+            "counts": [len(added), len(modified), len(deleted)]}
+
+
+def git_log_since(target_dir: str, since_iso: Optional[str], max_commits: int = 30) -> list[str]:
+    """Commit messages since the last check, if the project folder is a Git repo (read-only)."""
+    import subprocess
+
+    root = Path(target_dir)
+    if not (root / ".git").exists():
+        return []
+    cmd = ["git", "-C", str(root), "log", "--oneline", f"-n{max_commits}"]
+    if since_iso:
+        cmd.append(f"--since={since_iso}")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [line for line in (proc.stdout or "").splitlines() if line.strip()] if proc.returncode == 0 else []

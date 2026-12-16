@@ -71,6 +71,15 @@ Instead of multiple Project Manager Agents all claiming their project is Priorit
 
 ---
 
+
+### Portfolio Charter, referee and strategic reviews
+
+- **Charter:** send `charter` in Telegram (or run `pm.py charter`). The Portfolio Manager interviews you once — which projects matter most, hours per project, what must never slip, how to settle clashes — and saves the rules in `CHARTER.md` after you approve.
+- **Referee:** with a Charter, the Portfolio Manager decides once a day what the rules cover — risky task changes the PMs proposed, and PMs' requests for hours when their task is being pushed back by other priorities (grant now, or wait until a set date). Every decision names the rule it used, is logged in `PORTFOLIO_DECISIONS.md`, and is listed in the Sunday plan. Anything not covered goes to you, with a suggested new rule you can add with one tap — so it asks you less over time. Hard deadlines always stay yours.
+- **Strategic reviews:** before the Sunday plan, each high-priority project gets a strategic review every week (medium: monthly). It judges the project against what you want from it (income, learning, fun), stays quiet when things look fine, and only sends one or two lines — with evidence and confidence — when it sees a real risk or a better strategy. Tap **Discuss** to talk it through.
+- **The PM sees what you did:** each check-in lists files added/changed/deleted since the last one (videos and 3D files included, by name and size) and new commit messages. Send `note <project> <text or link>` to give it context or evidence (view counts, articles).
+- **It learns your taste:** your Useful / Redo taps are summed up weekly into `OWNER_PREFERENCES.md` (edit freely), which the PM reads before every draft. Ignored drafts count as neutral.
+
 ## 2. Pre-requisites
 
 - **OS:** Windows 11 (PowerShell)

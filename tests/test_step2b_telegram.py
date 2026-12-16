@@ -302,7 +302,7 @@ class WeeklyPlanTests(Base):
             )
 
         router = LLMRouter(mock_handler=handler)
-        weekly = run_portfolio_review(self.data_dir, router=router, now=NOW)
+        weekly = run_portfolio_review(self.data_dir, router=router, now=NOW, run_strategic=False)
         state = load_state(self.data_dir, self.cfg.quiet_hours.timezone)
         tg = FakeTelegram()
         self.assertTrue(send_weekly_plan(self.data_dir, state, self.cfg, weekly, NOW, tg))
