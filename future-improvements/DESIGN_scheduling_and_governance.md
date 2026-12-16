@@ -1,6 +1,6 @@
 # Design: Dependency-Aware Scheduling & Portfolio Governance
 
-**Status:** Approved in concept (2026-12-16) — not implemented yet.
+**Status:** Approved in concept (2026-12-16) — Step 1 foundation merged (PR #5); Steps 2–5 pending.
 **Replaces:** proposals #1, #2 and #3 in [`IMPROVEMENT_PROPOSALS.md`](IMPROVEMENT_PROPOSALS.md).
 
 ---
@@ -123,16 +123,37 @@ slipped, what it pushes back (dependent tasks, milestone, submission date) and t
 
 The owner taps one option and adds a one-line reason. Both are logged.
 
-**Delay with impact first.** When the owner delays a task, the engine first shows the knock-on
-effect ("pushing this 2 days moves T-07 and puts Friday's upload at risk"), then asks the reason:
+**Delay with impact first — and a real PM playbook instead of blind 15-minute task splitting.**
+Earlier engine code (`_find_stuck_tasks` / `UNSTICK DIRECTIVE` in `engine/runner.py`) forced every
+stuck or 48h-overdue task—even `blocked` tasks or 2-hour Blender/coding sessions—to be split into a
+`<=15-minute` starter step. Owner review (2026-12-16) replaced that rigid rule: when a task is
+delayed or stuck, the engine first shows the knock-on effect ("pushing this 2 days moves T-07 and
+puts Friday's upload at risk"), identifies the reason / work type, and acts like an accountable PM:
 
-| Reason | Consequence |
+| Reason / Work Type | Accountable PM Behavior |
 | :--- | :--- |
-| No time | Moves the task to a day with free hours |
-| Busy with higher priorities | Leaves it alone, puts it in the Sunday review for the Portfolio Manager |
-| Blocked | Asks what it's waiting for, pauses reminders until that's resolved |
-| Unclear | Drafts a first step or short plan so the task is easier to start |
-| Not important anymore | Offers to drop or park it, with owner confirmation |
+| **Blocked** *(waiting on a person, asset, or technical blocker)* | **Never go silent and forget it — switch to Unblocking Mode:**<br>1. Ask/record the exact blocker, who owns it, and the **expected unblock date**.<br>2. Propose a **workaround** or alternative path (*"can we edit with a scratch track while waiting for music?"*, alternate tool/vendor).<br>3. Offer concrete unblocking help (draft a follow-up message to unblock it) and pull forward independent tasks so the project keeps moving.<br>4. Follow up on the expected unblock date (*"expected today — resolved, escalate, or switch to workaround?"*). |
+| **No time / Busy with higher priorities** | **Negotiate first, then re-baseline cleanly (never leave dates floating):**<br>1. The Project Manager advocates for its project: computes concrete delay impact (slack eaten, milestone risk) and **negotiates with the Portfolio Manager** to prioritize the task when delay hurts.<br>2. If the Portfolio Manager agrees, hours are scheduled this week.<br>3. If the Portfolio Manager rules it lower priority under the Charter and says it must wait, the PM asks/sets **until when it will wait** (`deferred_until`), updates the **timeline and milestone projections**, and logs the trade-off. |
+| **Deep work** *(Blender, 3D, video editing, recording, complex code)* | **Never fragment into fake 15-minute sub-tasks — prepare an Execution Pack:**<br>1. Keep the task whole (setup/focus ramp-up alone takes 15+ minutes).<br>2. Prepare a ready-to-run pack in `ready_for_review/`: a simple step-by-step how-to guide, checklist, references, scripts, and asset pointers so **zero setup time is wasted**.<br>3. Ask the Portfolio Manager to reserve an uninterrupted **focused time block** (e.g., 2 hours) so the owner can sit down and execute immediately. |
+| **Unclear / hard to start** *(blank-page ambiguity)* | **Break blank-page paralysis:**<br>Draft ~70% of the starting structure or concrete options so the owner edits/chooses instead of starting from zero. Only split out a small starter step when it genuinely makes sense for the work. |
+| **Procrastination / low energy** *(owner has time & clarity, just putting it off)* | **Warm, varied persistence — pull with curiosity, never guilt-trip** *(see 4-step escalation below)*. |
+| **Not important anymore** | Offer to drop or park it, with owner confirmation. |
+
+**Handling procrastination / low energy (insistent yet friendly, zero guilt):**
+Repeating identical reminders or scolding (*"deferred 3 times"*) trains the owner to ignore the bot.
+Instead, when a task is slipping from plain inertia, the PM rotates through four light tactics:
+
+1. **React, don't create (30-second curiosity hook):** Do the tedious prep and ask a tiny choice on
+   the phone (*"I drafted two intro angles for Episode 4 — reply A or B in 30 seconds"*). Answering
+   breaks inertia without feeling like "starting work."
+2. **Pull by near-term win, not guilt:** Connect the task to an immediate, rewarding finish line
+   (*"this is the last small piece before Milestone 1 is ready for the weekend"*).
+3. **Optional 10-minute "low-energy deal" (conversational, not task-list clutter):** Offer a tiny
+   commitment in the message without splintering `TASKS.md` (*"no energy for a full session today?
+   Give it 10 minutes over coffee to review the draft I prepared — stop right after if you want"*).
+4. **Friendly co-founder candor (change the angle after 2 skips):** Drop standard reminder phrasing
+   and ask warmly: *"This one seems heavy right now — is part of it tedious that I can prep/automate
+   further, or should we officially move it to Thursday so I stop bugging you until then?"*
 
 A delay that hits a **hard deadline** is never accepted quietly. It's flagged clearly and needs
 the owner's confirmation.

@@ -17,6 +17,7 @@ Where a decision differs from the original proposal, **this file wins**.
 | 11 | Feedback loop | Approved with changes | 2026-12-16 |
 | 12 | Weekly scorecard | Approved | 2026-12-16 |
 | 13 | Hours, cost and model routing | Approved with additions | 2026-12-16 |
+| 14 | Context-aware PM playbook (replaces blind 15-min split) | Approved, merged into [`DESIGN_scheduling_and_governance.md` §3.4](DESIGN_scheduling_and_governance.md) | 2026-12-16 |
 
 ---
 
@@ -192,3 +193,33 @@ task estimates (`est_hours`), corrected over time by actual hours, instead of an
 - **Per-PM overrides** on top (e.g. the video series PM always uses Claude for drafts).
 - Extends today's `models.routine_partner` / `models.weekly_strategic` settings rather than
   replacing them.
+
+## #14 — Context-aware PM playbook (replaces blind 15-minute split)
+
+Reviewed with the owner on 2026-12-16 after merging Step 1 (`PR #5`). Full table lives in
+[`DESIGN_scheduling_and_governance.md` §3.4](DESIGN_scheduling_and_governance.md). Key rules for
+Step 2 (delay reasons & unstick refactoring) and Step 4 (PM ↔ Portfolio Manager governance):
+
+- **Drop the rigid "split every stuck task into a `<=15-minute` starter step" rule** in
+  `engine/runner.py` (`_find_stuck_tasks` / `UNSTICK DIRECTIVE`). Match the PM's move to *why* the
+  task is delayed and *what kind of work* it is:
+  1. **Blocked:** a real PM does **not** just go silent. Track the blocker + owner + **expected
+     unblock date**, suggest **workarounds** or alternative paths, offer concrete help to clear the
+     block (e.g. draft a follow-up message), pull independent tasks forward, and check back on the
+     expected unblock date.
+  2. **No time / higher priorities:** the Project Manager calculates the concrete delay impact and
+     **negotiates with the Portfolio Manager** to prioritize the task if the slip hurts. If the
+     Portfolio Manager declines under the Charter, the PM sets an explicit **expected resume date**
+     (`deferred_until`) and updates the **timeline and milestone projections** instead of leaving
+     stale dates on paper.
+  3. **Deep work (Blender, 3D, video, complex code):** **never fragment** into fake 15-minute
+     sub-tasks. Prepare a complete **Execution Pack** (simple step-by-step how-to guide, checklist,
+     assets, references) and reserve an uninterrupted focused time block (e.g. 2 hours) so zero
+     setup time is wasted.
+  4. **Unclear / blank-page ambiguity:** draft ~70% of the structure or concrete options so the
+     owner edits/chooses instead of starting from zero.
+  5. **Procrastination / low energy:** use **warm, varied persistence** without guilt-tripping —
+     (a) 30-second A/B curiosity hook ("react, don't create"), (b) pull by near-term win/milestone,
+     (c) optional 10-minute "low-energy deal" in chat without cluttering `TASKS.md`, and (d) after
+     2 skips, friendly co-founder candor offering either to take over more tedious prep or
+     officially park the task until a chosen day.
