@@ -18,6 +18,7 @@ Where a decision differs from the original proposal, **this file wins**.
 | 12 | Weekly scorecard | Approved | 2026-12-16 |
 | 13 | Hours, cost and model routing | Approved with additions | 2026-12-16 |
 | 14 | Context-aware PM playbook (replaces blind 15-min split) | Approved, merged into [`DESIGN_scheduling_and_governance.md` §3.4](DESIGN_scheduling_and_governance.md) | 2026-12-16 |
+| 15 | How the PM works out why a task is delayed (no upfront explanation) | Approved | 2026-12-16 |
 
 ---
 
@@ -223,3 +224,34 @@ Step 2 (delay reasons & unstick refactoring) and Step 4 (PM ↔ Portfolio Manage
      (c) optional 10-minute "low-energy deal" in chat without cluttering `TASKS.md`, and (d) after
      2 skips, friendly co-founder candor offering either to take over more tedious prep or
      officially park the task until a chosen day.
+
+## #15 — How the PM works out why a task is delayed (no upfront explanation)
+
+Refines #14. The owner should **never have to explain upfront** why a task is late; asking for
+reasons every time would make the system tiring and the owner would stop using it.
+
+1. **The PM works the reason out itself, in this order, from what it already knows:**
+   1. **Technical / external block?** Is there a recorded blocker (status `blocked`, a waiting
+      dependency, a note or file showing it waits on a person or asset)? → **Blocked**.
+   2. **Priority conflict?** Has the Portfolio Manager pushed this project or task down for
+      something more important (tier, weekly plan, Charter decision)? → **Higher priorities**.
+      (Until Step 4, the PM uses the Portfolio Manager's tiers and weekly plan.)
+   3. **Neither?** Then it's on the owner: **short on time or putting it off**. The PM assumes
+      putting it off and starts the warm 4-step persistence from #14 (A/B hook → near win →
+      10-minute deal → co-founder candor). It never lectures or guilt-trips.
+2. **It listens to any reply and re-classifies.** If the owner answers in their own words, even
+   casually ("it's blocked, waiting for the music guy", "no time this week, Friday"), the PM
+   picks up the new information, changes the reason (e.g. to **Blocked**, recording the blocker
+   and expected date), and switches to the matching behaviour from #14.
+3. **One tap is enough when the guess is wrong.** Buttons such as "no time", "blocked",
+   "higher priority" let the owner correct the reason without typing. Typing is optional.
+4. **Work type is inferred too.** The PM infers whether a task is deep work (Blender, 3D, video,
+   recording, complex code) from its title, notes and project files; the owner only corrects it
+   when it's wrong.
+5. **What counts as a "skip"** (for "after 2 skips" in #14): only when the owner says `later` or
+   taps a delay button. **Ignored reminders stay neutral** (consistent with the earlier decision).
+6. **Who decides what:** code decides the order of checks and the mode (blocked / priorities /
+   time-or-procrastination / deep work / unclear); the AI only reads the owner's free-text reply
+   to extract the reason, and writes the content (drafts, Execution Pack, A/B options, follow-up
+   messages).
+
